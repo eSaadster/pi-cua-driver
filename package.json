@@ -1,0 +1,48 @@
+{
+  "name": "@injaneity/pi-cua-driver",
+  "version": "0.1.0",
+  "description": "CUA Driver computer-use tools for Pi — background macOS automation without stealing focus.",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "computer-use",
+    "macos",
+    "cua",
+    "cua-driver",
+    "automation",
+    "background"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/injaneity/pi-cua-driver.git"
+  },
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "files": [
+    "extensions",
+    "skills",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "peerDependencies": {
+    "@mariozechner/pi-ai": "*",
+    "@mariozechner/pi-coding-agent": "*",
+    "@sinclair/typebox": "*"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}
