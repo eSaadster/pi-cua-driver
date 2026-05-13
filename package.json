@@ -1,5 +1,5 @@
 {
-  "name": "@injaneity/pi-cua-driver",
+  "name": "@eSaadster/pi-cua-driver",
   "version": "0.1.0",
   "description": "CUA Driver computer-use tools for Pi — background macOS automation without stealing focus.",
   "type": "module",
@@ -17,7 +17,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/injaneity/pi-cua-driver.git"
+    "url": "git+https://github.com/eSaadster/pi-cua-driver.git"
   },
   "engines": {
     "node": ">=20.6.0"

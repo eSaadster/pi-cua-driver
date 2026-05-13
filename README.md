@@ -1,4 +1,4 @@
-# @injaneity/pi-cua-driver
+# @eSaadster/pi-cua-driver
 
 CUA Driver computer-use tools for [Pi](https://pi.dev) — drive native macOS apps **in the background** without stealing focus, cursor, or Space.
 
@@ -24,12 +24,12 @@ Built on top of [cua-driver](https://github.com/trycua/cua/tree/main/libs/cua-dr
 ## Install
 
 ```bash
-pi install git:github.com/injaneity/pi-cua-driver
+pi install git:github.com/eSaadster/pi-cua-driver
 ```
 
 Or for project-local install:
 ```bash
-pi install -l git:github.com/injaneity/pi-cua-driver
+pi install -l git:github.com/eSaadster/pi-cua-driver
 ```
 
 ## Tools
