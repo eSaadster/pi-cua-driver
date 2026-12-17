@@ -4,10 +4,11 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Type, type Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
-import type { AXNode, Selector } from "./ax.js";
+import { parseAX, type AXNode, type Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import { callTool, type CuaResult } from "./client.js";
-import { scanWindow, recordedSelector, windowsFor } from "./windows.js";
+import { scanWindow, recordedSelector, rememberSnapshot, snapshotToken, windowsFor } from "./windows.js";
+import { goalObservation, type GoalObservation } from "./goal-observation.js";
 import { maxCandidates, pickDecision } from "./decision.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, selectorOf, shortlist, supportedFor } from "./decision-targets.js";
 
@@ -89,9 +90,57 @@ async function captureStep(active: Recording, name: string, input: Args, signal?
 	return step;
 }
 
+function actionError(error: string): CuaResult {
+	return { content: [{ type: "text", text: error }], details: { error }, isError: true };
+}
+
+function actionMatches(goal: GoalObservation, name: string, args: Args): boolean {
+	return goal.tool === name && goal.pid === args.pid && goal.window_id === args.window_id &&
+		goal.element_index === args.element_index && goal.value === args.value &&
+		Object.keys(args).every((key) => key === "pid" || key === "window_id" || key === "element_index" || key === "value");
+}
+
+async function fusedAction(goal: GoalObservation, token: string, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
+	const { pid, window_id, tool, value } = goal;
+	goal.dispatched = true;
+	const result = await callTool("run_steps", {
+		pid, window_id,
+		steps: [{ tool, args: { pid, window_id, element_token: token, post_action_wait: "none", ...(value !== undefined && { value }) } }],
+		observe: { include_screenshot: false, since: null },
+	}, options);
+	if (result.isError) return result;
+	const { steps, observation } = result.details as {
+		steps?: { ok?: boolean; message?: string }[];
+		observation?: { ok?: boolean; state?: Record<string, unknown> };
+	};
+	if (result.details.ok === false || !Array.isArray(steps) || steps.length !== 1 || steps[0]?.ok !== true) {
+		return actionError(steps?.[0]?.message || "Driver did not confirm the fused action.");
+	}
+	const state = observation?.state;
+	if (observation?.ok && state?.pid === pid && state.window_id === window_id && typeof state.tree_markdown === "string") {
+		const nodes = parseAX(state.tree_markdown);
+		rememberSnapshot(pid, window_id, { details: state, content: [] }, nodes);
+		goal.nodes = nodes;
+	}
+	const details = { completed: 1 };
+	return { content: [{ type: "text", text: "Driver completed one action." }], details, structuredContent: details };
+}
+
 export async function performAction(name: string, args: Args, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
 	const active = recording;
-	if (!active) return callTool(name, args, options);
+	const { pid, window_id, element_index, ...rest } = args;
+	const token = typeof pid === "number" && typeof window_id === "number" && typeof element_index === "number"
+		? snapshotToken(pid, window_id, element_index) : undefined;
+	const wireArgs = token ? { ...rest, pid, window_id, element_token: token } : args;
+	if (!active) {
+		const goal = goalObservation.getStore();
+		if (goal && actionMatches(goal, name, args)) {
+			if (goal.dispatched) return actionError("The goal action was already dispatched.");
+			if (token !== goal.token) return actionError("AX snapshot changed before the approved goal action.");
+			if (token) return fusedAction(goal, token, options);
+		}
+		return callTool(name, wireArgs, options);
+	}
 	// An unsupported action must not turn a partial workflow into a reusable skill.
 	if (!active.error) {
 		try {
@@ -101,7 +150,7 @@ export async function performAction(name: string, args: Args, options: { signal?
 		}
 	}
 	try {
-		const result = await callTool(name, args, options);
+		const result = await callTool(name, wireArgs, options);
 		checkResult(result);
 		return result;
 	} catch (error) {

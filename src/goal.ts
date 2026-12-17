@@ -3,7 +3,8 @@ import { checkResult } from "./batch.js";
 import type { CuaResult } from "./client.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, supportedFor } from "./decision-targets.js";
 import { pickDecision } from "./decision.js";
-import { scanWindow } from "./windows.js";
+import { goalObservation, settleGoalObservation, structuralSignature, type GoalObservation } from "./goal-observation.js";
+import { scanWindow, snapshotToken } from "./windows.js";
 
 type Action = { target: Selector } & ({ action: "press" } | { action: "set_value"; value: string });
 interface Goal {
@@ -84,12 +85,22 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 			if (finished()) break;
 			const node = visible(nodes, action.target);
 			if (!node || !actionable(node) || blockedTarget(node)) return result("stopped", "chosen control changed before dispatch");
-			const args = { pid, window_id, element_index: node.index, ...(action.action === "set_value" && { value: action.value }) };
+			const tool = action.action === "press" ? "click" : "set_value";
+			const element_index = node.index!;
+			const value = action.action === "set_value" ? action.value : undefined;
+			const args = { pid, window_id, element_index, ...(value !== undefined && { value }) };
+			const observation: GoalObservation = { tool, pid, window_id, element_index, value, token: snapshotToken(pid, window_id, element_index) };
+			const before = observation.token ? structuralSignature(nodes) : undefined;
 			attempted = true;
-			checkResult(await invoke(action.action === "press" ? "cua_click" : "cua_set_value", args, runSignal));
+			// invoke still runs Pi's nested policy. Only the actual child handler
+			// can consume this scoped observation and dispatch the fused action.
+			checkResult(await goalObservation.run(observation, () => invoke(`cua_${tool}`, args, runSignal)));
 			attempted = false;
 			used.add(i);
-			await read();
+			if (observation.nodes) nodes = observation.nodes;
+			else await read();
+			const changed = () => finished() || structuralSignature(nodes) !== before;
+			if (observation.dispatched && !changed()) await settleGoalObservation(read, changed, runSignal);
 		}
 		return result("done");
 	} catch (error) {

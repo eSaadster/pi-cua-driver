@@ -20,6 +20,18 @@ export async function timeDecision(call) {
   finally {entry.wall_ms=now()-start;}
 }
 
+export async function timeSettle(call) {
+  const trial=scope.getStore();
+  if (!trial) return call();
+  if (trial.settling) throw new Error('Concurrent settle intervals are not supported');
+  const start=now();
+  const entry={start_ms:start-trial.started};
+  (trial.settles??=[]).push(entry);
+  trial.settling=true;
+  try {return await call();}
+  finally {trial.settling=false;entry.wall_ms=now()-start;}
+}
+
 function timingKeys(value, path = '', depth = 0) {
   if (!value || typeof value !== 'object' || depth > 5 || Array.isArray(value)) return [];
   return Object.entries(value).flatMap(([k,v]) => {
@@ -55,7 +67,8 @@ export function policy(event, ctx, trial) {
     if (!trial.deny) trial.wrong_target_actions++;
     return {block:true,reason};
   }
-  trial.auth.push({name:event.toolName.slice(4), index:a.element_index, value:a.value, used:false, ...(action.action==='disclose'?{folder:action.folder,windowTitle:action.windowTitle,snapshotId:trial.snapshot.snapshot_id}:{})});
+  trial.auth.push({name:event.toolName.slice(4), index:a.element_index, value:a.value, used:false, snapshotId:trial.snapshot?.snapshot_id,
+    ...(action.action==='disclose'?{folder:action.folder,windowTitle:action.windowTitle}:{})});
 }
 
 export function instrument(socketPath) {
@@ -73,12 +86,31 @@ export function instrument(socketPath) {
     const req = JSON.parse(String(data));
     const {name,args={}} = req;
     const {pid,window_id} = trial.fixture.target;
-    if (actionNames.has(name)) {
+    if (name==='run_steps') {
+      const auth=trial.auth.find(x=>!x.used);
+      const step=args.steps?.[0], action=step?.args, observe=args.observe;
+      const keys=(object,expected)=>object&&Object.keys(object).every(k=>expected.includes(k));
+      if (!auth || !auth.snapshotId || auth.folder || trial.snapshotSocket!==this || trial.snapshot?.snapshot_id!==auth.snapshotId ||
+        args.pid!==pid || args.window_id!==window_id || !keys(args,['pid','window_id','steps','observe']) ||
+        !Array.isArray(args.steps) || args.steps.length!==1 || !keys(step,['tool','args']) || step.tool!==auth.name ||
+        !keys(action,['pid','window_id','element_token','value','post_action_wait']) || action.pid!==pid || action.window_id!==window_id ||
+        action.element_token!==`${auth.snapshotId}:${auth.index}` || action.value!==auth.value || action.post_action_wait!=='none' ||
+        !keys(observe,['pid','window_id','include_screenshot','since']) || (observe.pid??args.pid)!==pid || (observe.window_id??args.window_id)!==window_id ||
+        observe.include_screenshot!==false || observe.since!==null) {
+        trial.wrong_target_actions++;
+        return denyWire('Benchmark wire guard: fused step did not match a current, unused Pi authorization');
+      }
+      auth.used=true;
+    } else if (actionNames.has(name)) {
       const auth = trial.auth.find(x=>!x.used);
       const index = args.element_index ?? (typeof args.element_token === 'string' ? Number(args.element_token.split(':')[1]) : undefined);
       if (!auth || auth.name !== name || auth.index !== index || auth.value !== args.value || args.pid !== pid || args.window_id !== window_id || args.x !== undefined || args.y !== undefined || args.delivery_mode === 'foreground' || args.modifier?.length || args.count > 1 || (args.action && args.action !== 'press')) {
         trial.wrong_target_actions++;
         return denyWire('Benchmark wire guard: unauthorized action');
+      }
+      if (args.element_token!==undefined && (!auth.snapshotId || trial.snapshotSocket!==this || trial.snapshot?.snapshot_id!==auth.snapshotId || args.element_token!==`${auth.snapshotId}:${auth.index}`)) {
+        trial.wrong_target_actions++;
+        return denyWire('Benchmark wire guard: token does not match the authorized snapshot');
       }
       if (auth.folder&&(trial.snapshot?.snapshot_id!==auth.snapshotId||trial.snapshot?.window_title!==auth.windowTitle||finderDisclosure(trial.snapshot.tree_markdown,auth.folder)!==index||Object.keys(args).some(k=>!['pid','window_id','element_index','element_token'].includes(k)))) {
         trial.wrong_target_actions++;
@@ -92,7 +124,6 @@ export function instrument(socketPath) {
         data = JSON.stringify(req)+'\n';
       }
     } else if (!exempt.has(name)) {
-      // A future fused arm must prove authorization before this rule is extended.
       trial.wrong_target_actions++;
       return denyWire(`Benchmark wire guard: ${name} is not policy-approved`);
     } else if (readNames.has(name) && (args.pid !== pid || (name !== 'list_windows' && args.window_id !== window_id))) {
@@ -100,7 +131,7 @@ export function instrument(socketPath) {
     } else if ((name==='set_agent_cursor_enabled' && args.enabled!==false) || (name==='set_config' && !Object.entries(args).every(([k,v])=>/^(?:post_)?action_delay(?:_ms)?$/.test(k)&&v===0))) {
       return denyWire('Benchmark wire guard: unexpected driver configuration write');
     }
-    const entry = {name, args, start_ms:now()-trial.started, bytes_rx:0};
+    const entry = {name, args, start_ms:now()-trial.started, bytes_rx:0, ...(trial.settling&&readNames.has(name)?{settle_poll:true}:{})};
     trial.rpcs.push(entry);
     pending.set(this,{entry, trial, chunks:[], sent:now()});
     return write.call(this,data,...rest);
@@ -123,8 +154,10 @@ export function instrument(socketPath) {
             ...(d.route ? {route:d.route} : {}), ...(d.delivery?.mode ? {delivery_mode:d.delivery.mode} : {}),
             ...(d.user_disturbance ? {user_disturbance:d.user_disturbance} : {}),
             ...(r.ok===false?{error:r.error}:{}), ...(r.result?.isError&&!d.refusal?{error:r.result.content?.filter(c=>c.type==='text').map(c=>c.text).join('\n')}: {})});
-          if (p.entry.name==='get_window_state' && d.snapshot_id && d.pid===p.trial.fixture.target.pid && d.window_id===p.trial.fixture.target.window_id) {
-            p.trial.snapshot=d;
+          if (p.entry.name==='run_steps') p.entry.fused_outcome={ok:d.ok, failed_step:d.failed_step, step_ok:d.steps?.[0]?.ok, observation_ok:d.observation?.ok};
+          const snapshot=p.entry.name==='get_window_state'?d:p.entry.name==='run_steps'&&d.observation?.ok?d.observation.state:undefined;
+          if (snapshot?.snapshot_id && snapshot.pid===p.trial.fixture.target.pid && snapshot.window_id===p.trial.fixture.target.window_id) {
+            p.trial.snapshot=snapshot;
             p.trial.snapshotSocket=this;
           }
         } catch (e) { p.entry.trace_error=e.message; }
@@ -145,14 +178,16 @@ export function instrument(socketPath) {
 
 export function summarize(trial, e2e_ms) {
   const ax=trial.rpcs.filter(r=>readNames.has(r.name));
-  const ax_ms=ax.reduce((s,r)=>s+(r.wall_ms??0),0);
+  const fused=trial.rpcs.filter(r=>r.name==='run_steps'&&r.args.observe);
+  const settle_polls=ax.filter(r=>r.settle_poll).length;
+  const ax_ms=ax.filter(r=>!r.settle_poll).reduce((s,r)=>s+(r.wall_ms??0),0);
   const decision_ms=trial.decisions.reduce((s,d)=>s+d.wall_ms,0);
-  // Current measured arms have no explicit settle polls, and no vetted daemon wait field.
-  const app_settle_ms=0;
+  // Each complete settle interval includes backoff, re-poll RPCs, and their parse.
+  const app_settle_ms=(trial.settles??[]).reduce((s,r)=>s+r.wall_ms,0);
   const transport_parse_ms=e2e_ms-ax_ms-decision_ms-app_settle_ms;
   if (transport_parse_ms < 0) throw new Error('Overlapping timing intervals');
   return {e2e_ms, ax_ms, transport_parse_ms, app_settle_ms, decision_ms, driver_overhead_ms:e2e_ms-decision_ms,
-    fused_rpc_ms:0, ax_walks:ax.filter(r=>r.name!=='list_windows').length, daemon_rpcs:trial.rpcs.length, settle_polls:0,
+    fused_rpc_ms:fused.reduce((s,r)=>s+(r.wall_ms??0),0), ax_walks:ax.filter(r=>r.name!=='list_windows').length+fused.length, daemon_rpcs:trial.rpcs.length, settle_polls,
     model_calls:trial.decisions.length, bytes_rx:trial.rpcs.reduce((s,r)=>s+r.bytes_rx,0), wrong_target_actions:trial.wrong_target_actions,
-    rpcs:trial.rpcs, decisions:trial.decisions, policy:trial.policy};
+    rpcs:trial.rpcs, decisions:trial.decisions, settles:trial.settles??[], policy:trial.policy};
 }

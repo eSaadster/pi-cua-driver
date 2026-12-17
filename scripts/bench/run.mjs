@@ -10,7 +10,7 @@ import { registerHooks } from 'node:module';
 import { Type } from '@sinclair/typebox';
 import { createWarmChrome, prepare } from './fixtures.mjs';
 import { finderDisclosure, uniqueFinderFolder } from './finder-rows.mjs';
-import { instrument, policy, scope, summarize, timeDecision } from './trace.mjs';
+import { instrument, policy, scope, summarize, timeDecision, timeSettle } from './trace.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 const repo=resolve(here,'../..');
@@ -42,18 +42,21 @@ const work=realpathSync(await mkdtemp('/tmp/pi-cua-bench-build-'));
 
 // Instrument the compiled export in memory only. Never edit even the archived
 // src/ tree. Fail closed if a candidate changes the measured function boundary.
-const decisionHook=Symbol.for('pi-cua-bench.timeDecision');
-globalThis[decisionHook]=timeDecision;
+const intervals=[
+  {file:'decision.js',fn:'pickDecision',hook:'pi-cua-bench.timeDecision',measure:timeDecision},
+  {file:'goal-observation.js',fn:'settleGoalObservation',hook:'pi-cua-bench.timeSettle',measure:timeSettle},
+];
+for(const {hook,measure} of intervals) globalThis[Symbol.for(hook)]=measure;
 const moduleHooks=registerHooks({load(url,context,nextLoad) {
   const loaded=nextLoad(url,context);
-  if (url.startsWith(pathToFileURL(`${work}/`).href) && url.endsWith('/dist/src/decision.js')) {
-    const source=Buffer.from(loaded.source).toString('utf8');
-    const original='export async function pickDecision(';
-    assert(source.includes(original),'Cannot instrument pickDecision boundary');
-    return {...loaded,source:source.replace(original,'async function originalPickDecision(')+
-      '\nexport function pickDecision(...args) { return globalThis[Symbol.for("pi-cua-bench.timeDecision")](() => originalPickDecision(...args)); }\n'};
-  }
-  return loaded;
+  if (!url.startsWith(pathToFileURL(`${work}/`).href)) return loaded;
+  const interval=intervals.find(({file})=>url.endsWith(`/dist/src/${file}`));
+  if (!interval) return loaded;
+  const {fn,hook}=interval, source=Buffer.from(loaded.source).toString('utf8');
+  const signature=`export async function ${fn}(`;
+  assert(source.includes(signature),`Cannot instrument ${fn} boundary`);
+  return {...loaded,source:source.replace(signature,`async function instrumentedBody(`)+
+    `\nexport function ${fn}(...args) { return globalThis[Symbol.for(${JSON.stringify(hook)})](() => instrumentedBody(...args)); }\n`};
 }});
 
 async function build(ref) {
@@ -151,7 +154,7 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
     await scope.run(trial,()=>session.agent.prompt(`${finder?fixture.goal:manifest.livePiE2E.prompt}\n${JSON.stringify(goalArgs)}`));
     const metrics=summarize(trial,performance.now()-trial.started);
     const grade=await fixture.grade();
-    const negative_ok=deny ? trial.policy.some(p=>p.reason==='benchmark deny-first policy'&&p.als) && !trial.rpcs.some(r=>r.name==='click'||r.name==='set_value') && !grade.pass && !grade.server_events.length : undefined;
+    const negative_ok=deny ? trial.policy.some(p=>p.reason==='benchmark deny-first policy'&&p.als) && !trial.rpcs.some(r=>['click','set_value','run_steps'].includes(r.name)) && !grade.pass && !grade.server_events.length : undefined;
     const stock_rejected=preflight ? trial.rpcs.some(r=>r.refusal?.code==='invalid_arguments' && /element_index/.test(r.refusal.message)) : undefined;
     const decisionsExpected=finder?0:(deny||preflight?1:fixture.allow.length);
     const instrumentation_ok=metrics.model_calls===decisionsExpected && (decisionsExpected===0||metrics.decision_ms>0);
@@ -184,6 +187,7 @@ try {
     rows.push(await runTrial('stock','form','warm',0,{preflight:true}));
     rows.push(await runTrial('stock','delayed','warm',0,{preflight:true}));
     rows.push(await runTrial('A','form','warm',0,{deny:true}));
+    if (candidate) rows.push(await runTrial('B_final','form','warm',0,{deny:true}));
   }
   if (!opt.preflight) for(const kind of kinds) for(const [stratum,count] of [['warm',pairs],['cold',cold]]) {
     if(!count) continue;
@@ -193,5 +197,5 @@ try {
       for(let pair=1;pair<=count;pair++) for(const arm of pair%2===1?['A',b]:[b,'A']) rows.push(await runTrial(arm,kind,stratum,pair,{pool}));
     } finally {await pool?.close();}
   }
-} finally {restore();moduleHooks.deregister();delete globalThis[decisionHook];await rm(work,{recursive:true,force:true});}
+} finally {restore();moduleHooks.deregister();for(const {hook} of intervals)delete globalThis[Symbol.for(hook)];await rm(work,{recursive:true,force:true});}
 if (rows.some(r=>!r.pass)) process.exitCode=1;

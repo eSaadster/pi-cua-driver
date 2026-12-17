@@ -16,25 +16,41 @@ export function windowsFor(details: Record<string, unknown>, pid: number): Windo
 	return details.windows.filter((w) => w && Number.isInteger(w.window_id) && (w.pid === undefined || w.pid === pid));
 }
 
-// Preserve only the latest selector map per window, not the raw tree or field values.
-const snapshots = new Map<string, Map<number, Selector>>();
+// Preserve the latest selectors and snapshot identity, not the raw tree or field values.
+interface Snapshot {
+	selectors: Map<number, Selector>;
+	snapshotId?: string;
+	uiTreeRevision?: number;
+}
+const snapshots = new Map<string, Snapshot>();
 
 export function clearSnapshots(): void {
 	snapshots.clear();
 }
 
 export function recordedSelector(pid: number, windowId: number, index: number): Selector | undefined {
-	return snapshots.get(`${pid}:${windowId}`)?.get(index);
+	return snapshots.get(`${pid}:${windowId}`)?.selectors.get(index);
 }
 
-function remember(key: string, nodes: AXNode[]): void {
+export function snapshotToken(pid: number, windowId: number, index: number): string | undefined {
+	const id = snapshots.get(`${pid}:${windowId}`)?.snapshotId;
+	return id && Number.isSafeInteger(index) && index >= 0 ? `${id}:${index}` : undefined;
+}
+
+export function rememberSnapshot(pid: number, windowId: number, result: CuaResult, nodes: AXNode[]): void {
+	const key = `${pid}:${windowId}`;
 	const selectors = new Map<number, Selector>();
 	for (const { index, role, title, label, identifier } of nodes) {
 		if (index !== undefined && (title || label || identifier)) selectors.set(index, { role, title, label, identifier });
 	}
 	snapshots.delete(key);
 	if (snapshots.size >= 8) snapshots.delete(snapshots.keys().next().value!);
-	snapshots.set(key, selectors);
+	const { snapshot_id, ui_tree_revision } = result.details;
+	snapshots.set(key, {
+		selectors,
+		snapshotId: typeof snapshot_id === "string" && /^s[0-9a-f]{8}$/.test(snapshot_id) ? snapshot_id : undefined,
+		uiTreeRevision: typeof ui_tree_revision === "number" ? ui_tree_revision : undefined,
+	});
 }
 
 interface ReadOptions {
@@ -53,7 +69,7 @@ export async function scanWindow(pid: number, window_id: number, signal?: AbortS
 	if (result.isError) return { result, nodes: [] };
 	const source = result.details.tree_markdown ?? result.content.find((part) => part.type === "text")?.text ?? "";
 	const nodes = parseAX(String(source));
-	remember(key, nodes);
+	rememberSnapshot(pid, window_id, result, nodes);
 	return { result, nodes };
 }
 

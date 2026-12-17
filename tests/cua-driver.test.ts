@@ -11,6 +11,7 @@ import { Value } from "@sinclair/typebox/value";
 import extension from "../extensions/cua-driver.js";
 import { callTool, getDaemonStatus, type CuaResult } from "../src/client.js";
 import { closeDaemonConnection } from "../src/daemon.js";
+import { clearSnapshots } from "../src/windows.js";
 
 const dir = await mkdtemp("/tmp/pi-cua-test-");
 const path = join(dir, "driver.sock");
@@ -34,6 +35,14 @@ const requests: Array<{ method: string; name: string; args: Record<string, unkno
 let connections = 0;
 let failAt = 0;
 let afterAction: (name: string) => void = () => {};
+let tokenSnapshots = false;
+let beforeRead = () => {};
+let failedFusedStep = false;
+function snapshot() {
+	return { tree_markdown: currentTree, ...(tokenSnapshots && {
+		pid: currentPid, window_id: currentWindow, snapshot_id: `s${requests.length.toString(16).padStart(8, "0")}`, ui_tree_revision: requests.length,
+	}) };
+}
 const originalFetch = globalThis.fetch;
 const zen: Array<{ model: string; state: string; questions: { pick: { criteria: Record<string, null> } }; auth?: string | null; redirect?: unknown }> = [];
 let zenReply: (body: { state: string; questions: { pick: { criteria: Record<string, null> } } }) => unknown = () => { throw new Error("Unexpected Zen request") };
@@ -51,6 +60,8 @@ const server = createServer((socket) => {
 		}
 		const failed = !setup && requests.length === failAt;
 		if (!setup && ["click", "set_value"].includes(request.name)) afterAction(request.name);
+		if (request.name === "run_steps" && !failedFusedStep) afterAction(request.args.steps[0].tool);
+		if (request.name === "get_window_state") beforeRead();
 		if (request.name === "start_recording") recordingDir = request.args.output_dir;
 		if (request.name === "stop_recording") recordingDir = undefined;
 		const windows = [{ pid: currentPid, window_id: currentWindow, title: "Form" }];
@@ -60,7 +71,9 @@ const server = createServer((socket) => {
 			get_accessibility_tree: { apps: [{ bundle_id: "test.app", pid: currentPid }] },
 			launch_app: { pid: currentPid, windows: request.args.name === "Cold" ? [] : [{ window_id: 2, title: "", z_index: 99 }, ...windows] },
 			list_windows: { windows },
-			get_window_state: { tree_markdown: currentTree },
+			get_window_state: snapshot(),
+			run_steps: failedFusedStep ? { ok: false, steps: [{ ok: false, message: "fused step failed" }] }
+				: { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } },
 		};
 		const ax = request.name === "get_window_state";
 		const result = {
@@ -116,6 +129,10 @@ beforeEach(() => {
 	config = {};
 	failAt = 0;
 	afterAction = () => {};
+	beforeRead = () => {};
+	tokenSnapshots = false;
+	failedFusedStep = false;
+	clearSnapshots();
 	zen.length = 0;
 	zenReply = () => { throw new Error("Unexpected Zen request") };
 	for (const key of ["CUA_OPENCODE_API_KEY", "OPENCODE_API_KEY", "SYSTEM_ONE_API_KEY", "SYSTEM_ONE_BASE_URL"]) delete process.env[key];
@@ -455,6 +472,67 @@ test("cua_execute_goal reports the window and marks the action unverified if dis
 	assert.equal(result.details.attempted_unverified, true);
 	assert.match(String(result.details.error), /AX write failed/);
 	assert.deepEqual(requests.filter((r) => r.name !== "get_window_state").map((r) => [r.name, r.args.element_index]), [["click", 3]]);
+});
+
+function prepareTokenGoal() {
+	tokenSnapshots = true;
+	currentTree = '[3] AXLink "Settings"';
+	process.env.CUA_OPENCODE_API_KEY = "k";
+	zenReply = () => ({ usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a0", confidence: 1, probabilities: { a0: 1, none: 0 } } } });
+	return { ...target, goal: "Open settings", allow: [{ action: "press", target: { role: "AXLink", title: "Settings" } }], done: { target: { role: "AXStaticText", title: "Done" } } };
+}
+
+const tokenDone = '[5] AXStaticText "Done"\n[9] AXButton "Back"';
+const nested = { async executeTool(name: string, args: object) { return { result: await execute(name, args), isError: false }; } };
+
+test("approved nested action fuses observation and caches its successor token", async () => {
+	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = tokenDone; };
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		assert.equal(name, "cua_click");
+		assert.deepEqual(args, { ...target, element_index: 3 });
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "done");
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps"]);
+	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000002:3", post_action_wait: "none" } }], observe: { include_screenshot: false, since: null } });
+	await execute("cua_click", { ...target, element_index: 9 });
+	assert.deepEqual(requests.at(-1)?.args, { ...target, element_token: "s00000003:9" });
+});
+
+test("denied nested action never reaches the driver; a failed fused step never retries", async () => {
+	const goal = prepareTokenGoal();
+	const denied = await execute("cua_execute_goal", goal, { async executeTool() {
+		return { result: { content: [{ type: "text", text: "denied by policy" }] }, isError: true };
+	} });
+	assert.match(String(denied.details.error), /denied by policy/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
+	requests.length = 0;
+	failedFusedStep = true;
+	const failed = await execute("cua_execute_goal", goal, nested);
+	assert.equal(failed.details.attempted_unverified, true);
+	assert.match(String(failed.details.error), /fused step failed/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps"]);
+});
+
+test("modified nested arguments use an ordinary token action and successor read", async () => {
+	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = tokenDone; };
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		return nested.executeTool(name, { ...args, count: 1 });
+	} });
+	assert.equal(result.details.status, "done");
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "click", "get_window_state"]);
+	assert.equal(requests[2].args.element_token, "s00000002:3");
+});
+
+test("a focus-only or index-only change in the fused successor still allows one settle poll", async () => {
+	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = '[17] AXLink "Settings" [focused=true]'; };
+	beforeRead = () => { if (requests.length === 4) currentTree = tokenDone; };
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "done");
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps", "get_window_state"]);
 });
 
 test("concurrent calls receive their own replies; driver errors and lost replies never retry", async () => {

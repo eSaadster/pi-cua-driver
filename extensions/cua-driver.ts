@@ -592,10 +592,11 @@ async function invokeAction(id: string, name: string, args: Record<string, unkno
 	signal: AbortSignal | undefined, ctx: ExtensionContext,
 ) {
 	const action = validateAction(name, args);
-	// Newer Pi hosts apply tool-call policies to nested invocations.
+	// Keep the exact validated child call visible to Pi's nested policy. The
+	// child handler, not this parent, may consume a scoped goal observation.
 	if (ctx && "executeTool" in ctx && typeof ctx.executeTool === "function") {
 		const { result, isError } = await ctx.executeTool(name, args, { signal });
-		return { ...result, details: result.details ?? {}, isError };
+		return { ...result, details: result.details ?? {}, isError: isError || ("isError" in result && result.isError === true) };
 	}
 	return action.execute(id, args, signal, undefined, ctx);
 }
