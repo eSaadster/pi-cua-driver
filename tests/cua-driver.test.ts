@@ -30,6 +30,7 @@ let currentPid = 100;
 let currentWindow = 200;
 let recordingDir: string | undefined;
 let config: Record<string, unknown> = {};
+let cursorReply: (args: Record<string, unknown>) => unknown = () => undefined;
 const setupRequests: Array<{ name: string; args: Record<string, unknown> }> = [];
 const requests: Array<{ method: string; name: string; args: Record<string, unknown> }> = [];
 let connections = 0;
@@ -54,6 +55,10 @@ const server = createServer((socket) => {
 		const setup = ["set_agent_cursor_enabled", "get_config", "set_config"].includes(request.name);
 		if (setup) setupRequests.push(request);
 		else requests.push(request);
+		if (request.name === "set_agent_cursor_enabled") {
+			const reply = cursorReply(request.args);
+			if (reply) return socket.write(JSON.stringify(reply) + "\n");
+		}
 		if (request.name === "lost_reply") return socket.destroy();
 		if (request.name === "timeout") return;
 		if (request.name === "driver_error" || request.args.window_id === 404) {
@@ -131,6 +136,7 @@ beforeEach(() => {
 	currentWindow = 200;
 	currentTree = tree;
 	config = {};
+	cursorReply = () => undefined;
 	failAt = 0;
 	afterAction = () => {};
 	beforeRead = () => {};
@@ -237,6 +243,22 @@ test("socket setup clears only supported delays, once per fresh connection", asy
 		["set_agent_cursor_enabled", { enabled: false, cursor_id: "default" }], ["get_config", {}],
 		["set_config", { post_action_delay: 0, action_delay_ms: 0 }],
 	]);
+});
+
+test("a rejected legacy cursor toggle gets one fallback per connection", async () => {
+	const envelopeError = { ok: false, error: "unknown argument cursor_id" };
+	const toolError = { ok: true, result: { isError: true, content: [{ type: "text", text: "unknown argument cursor_id" }] } };
+	for (const [reply, acceptFallback] of [[envelopeError, false], [toolError, true]] as const) {
+		closeDaemonConnection();
+		setupRequests.length = 0;
+		cursorReply = (args) => args.cursor_id !== undefined || !acceptFallback ? reply : undefined;
+		assert.equal((await callTool("one", {})).details.name, "one");
+		assert.equal((await callTool("two", {})).details.name, "two");
+		assert.deepEqual(setupRequests.map(({ name, args }) => [name, args]), [
+			["set_agent_cursor_enabled", { enabled: false, cursor_id: "default" }],
+			["set_agent_cursor_enabled", { enabled: false }], ["get_config", {}],
+		]);
+	}
 });
 
 test("typing leaves the driver's key delay unset unless the caller asks for one", async () => {

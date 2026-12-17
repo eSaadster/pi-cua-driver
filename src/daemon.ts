@@ -28,7 +28,7 @@ export async function callDaemon(
 
 	return new Promise((resolve, reject) => {
 		let sent = false;
-		let setup: "cursor" | "config" | "delays" | undefined;
+		let setup: "cursor" | "cursor_fallback" | "config" | "delays" | undefined;
 		let size = 0;
 		const chunks: Buffer[] = [];
 		const timer = setTimeout(() => fail(new Error(`cua-driver ${name} timed out`)), timeout);
@@ -57,8 +57,15 @@ export async function callDaemon(
 			socket.write('{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":false,"cursor_id":"default"}}\n');
 		}
 
-		function advanceSetup(reply: { ok: boolean; result?: { structuredContent?: Record<string, unknown> } }) {
-			if (setup === "cursor") {
+		function advanceSetup(reply: { ok: boolean; result?: { isError?: boolean; structuredContent?: Record<string, unknown> } }) {
+			if (setup === "cursor" && (reply.ok !== true || reply.result?.isError === true)) {
+				// New drivers scope the default cursor to the socket session and
+				// reject the legacy cursor_id. Retry this optional toggle only once.
+				setup = "cursor_fallback";
+				socket.write('{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":false}}\n');
+				return;
+			}
+			if (setup === "cursor" || setup === "cursor_fallback") {
 				setup = "config";
 				socket.write('{"method":"call","name":"get_config","args":{}}\n');
 				return;
