@@ -54,6 +54,14 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 		return !!target && (goal.done.value === undefined || target.value === goal.done.value);
 	}
 
+	function availableOptions() {
+		return goal.allow.flatMap((action, i) => {
+			if (used.has(i)) return [];
+			const node = visible(nodes, action.target);
+			return node && actionable(node) && !blockedTarget(node) ? [{ id: `a${i}`, label: `${action.action} ${labelOf(action.target)}` }] : [];
+		});
+	}
+
 	function result(status: "done" | "stopped", reason?: string): CuaResult {
 		const tree_markdown = compactAX(nodes);
 		const summary = `${status === "done" ? "Goal verified" : `Goal stopped: ${reason}`} (${used.size} actions completed).`;
@@ -69,11 +77,7 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 		await read();
 		while (!finished()) {
 			if (used.size >= max_steps) return result("stopped", "step limit reached");
-			const options = goal.allow.flatMap((action, i) => {
-				if (used.has(i)) return [];
-				const node = visible(nodes, action.target);
-				return node && actionable(node) && !blockedTarget(node) ? [{ id: `a${i}`, label: `${action.action} ${labelOf(action.target)}` }] : [];
-			});
+			const options = availableOptions();
 			if (!options.length) return result("stopped", "no unique approved control is available");
 			// Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
 			const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
@@ -99,8 +103,8 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 			used.add(i);
 			if (observation.nodes) nodes = observation.nodes;
 			else await read();
-			const changed = () => finished() || structuralSignature(nodes) !== before;
-			if (observation.dispatched && !changed()) await settleGoalObservation(read, changed, runSignal);
+			const ready = () => finished() || (structuralSignature(nodes) !== before && availableOptions().length > 0);
+			if (observation.dispatched && !ready()) await settleGoalObservation(read, ready, runSignal);
 		}
 		return result("done");
 	} catch (error) {

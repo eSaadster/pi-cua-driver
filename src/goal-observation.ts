@@ -20,12 +20,12 @@ export function structuralSignature(nodes: AXNode[]): string {
 		[role, title, label, identifier, value, state.split(" ").filter((part) => !/^focused(?:=|$)/.test(part)).join(" ")]));
 }
 
-// Wait only after a fused successor was unchanged. An ordinary action already
-// gets the driver's default wait and must not pay a second one here.
-export async function settleGoalObservation(read: () => Promise<void>, changed: () => boolean, signal: AbortSignal): Promise<void> {
-	for (const delay of [40, 80, 120, 160, 200]) {
+// A fused successor can be an intermediate loading tree. An ordinary action
+// already gets the driver's default wait and does not settle here.
+export async function settleGoalObservation(read: () => Promise<void>, ready: () => boolean, signal: AbortSignal): Promise<void> {
+	for (const delay of [25, 50, 80, 120, 160, 200]) {
 		await sleep(delay, undefined, { signal });
 		await read();
-		if (changed()) return;
+		if (ready()) return;
 	}
 }

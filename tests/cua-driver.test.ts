@@ -535,6 +535,27 @@ test("a focus-only or index-only change in the fused successor still allows one 
 	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps", "get_window_state"]);
 });
 
+test("fused navigation polls through changed loading trees until a control or the done marker is ready", async () => {
+	const goal = prepareTokenGoal();
+	goal.allow.push({ action: "press", target: { role: "AXLink", title: "Review" } });
+	zenReply = ({ questions }) => {
+		const choice = Object.keys(questions.pick.criteria).find((id) => id !== "none")!;
+		return { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1, none: 0 } } } };
+	};
+	afterAction = () => { currentTree = '[17] AXGroup "Loading"'; };
+	beforeRead = () => {
+		if (requests.length === 4) currentTree = '[8] AXLink "Review"';
+		if (requests.length === 7) currentTree = tokenDone;
+	};
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "done");
+	assert.equal(result.details.completed, 2);
+	assert.deepEqual(requests.map(({ name }) => name), [
+		"get_window_state", "get_window_state", "run_steps", "get_window_state",
+		"get_window_state", "run_steps", "get_window_state",
+	]);
+});
+
 test("concurrent calls receive their own replies; driver errors and lost replies never retry", async () => {
 	const names = ["one", "two", "three"];
 	const results = await Promise.all(names.map((name) => callTool(name, {})));
