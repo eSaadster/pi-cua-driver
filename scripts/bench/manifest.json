@@ -1,0 +1,31 @@
+{
+  "baseline": "05718d5682ac6175f982d64162df22fbb391b0bd",
+  "jevdriveReference": "51db8a0",
+  "host": {"os": "macOS", "version": "15.8.3", "arch": "x64", "node": "25.9.0"},
+  "pi": {"package": "@earendil-works/pi-coding-agent", "version": "1.10.0", "provider": "openai-codex", "model": "gpt-6.2-sol"},
+  "driverVersion": "0.76.7",
+  "chrome": {"readinessFlags": ["--force-renderer-accessibility", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"]},
+  "warmPairs": 40,
+  "coldPairs": 2,
+  "order": "AB then BA, alternating; one desktop controller",
+  "arms": {"stock": "pinned source, no translation", "A": "pinned source, click/set_value element_index -> fresh same-connection snapshot_id:element_index only", "B_smoke": "A again to validate instrumentation only", "B_final": "explicit candidate Git ref, no compatibility shims"},
+  "decision": {"model": "jev-1.13-free", "billing": "free", "mode": "local deterministic fetch stub, first available action in fixture order"},
+  "policy": "Real Pi SDK tool_call hook requires correct nested parent, same pid/window, exact fixture selector in latest snapshot, exact field value and action order. Driver wire guard requires a matching single-use authorization. Negative denies first action. No foreground, pixels, CDP or profile grants.",
+  "metrics": {
+    "e2e_ms": "Pi SDK scripted prompt boundary to session completion; independent grading excluded; cold launch/reset measured separately",
+    "ax_ms": "plain AX/window RPC wall-clock except explicit settle re-polls; fused observe time only if a vetted daemon field exists",
+    "transport_parse_ms": "e2e_ms - ax_ms - app_settle_ms - decision_ms; includes action RPCs with unreported waits, unknown fused split, driver discovery/setup, selector/policy/parse, and runner/Pi glue",
+    "app_settle_ms": "explicit settle intervals and AX re-polls after unchanged successor; include daemon wait only with vetted timing field; fixture delay is metadata not a subtraction",
+    "decision_ms": "wall-clock inside original pickDecision, observed at an in-memory compiled export wrapper; no live model inference in scripted smoke",
+    "driver_overhead_ms": "ax_ms + transport_parse_ms + app_settle_ms = e2e_ms - decision_ms",
+    "fused_rpc_ms": "entire run_steps RPC when observe present and no vetted split; diagnostic only, accounted exactly once in transport_parse_ms",
+    "ax_walks": "count requested AX observations, including fused observe; not proof of actual internal AX traversals; list_windows is timed in ax_ms but is not an AX walk",
+    "timingFields": "none assumed; inventory reply keys before adding an attribution rule"
+  },
+  "fixtures": {
+    "finder": {"goal": "Expand BranchOne, BranchTwo, and BranchThree via their List-view disclosure controls to reveal the exact leaf in the original Finder window", "depth": 3, "view": "List", "injectedDelayMs": 0},
+    "form": {"goal": "Enter the fixture code, choose Blue, and advance to Fixture Review", "code": "neon-code", "option": "blue", "injectedDelayMs": 0},
+    "delayed": {"goal": "Start stage one, then stage two, and reach Fixture Verified", "injectedDelayMs": 180, "delayedStages": 2}
+  },
+  "livePiE2E": {"phase": "after candidate exists", "prompt": "Call cua_execute_goal exactly once with these JSON arguments; do not issue any other tools. Report whether the goal finished.", "usesSamePolicy": true}
+}

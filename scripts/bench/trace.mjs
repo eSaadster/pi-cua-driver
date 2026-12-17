@@ -1,0 +1,158 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Socket } from 'node:net';
+import { finderDisclosure } from './finder-rows.mjs';
+
+export const scope = new AsyncLocalStorage();
+const now = () => performance.now();
+const readNames = new Set(['get_window_state','get_accessibility_tree','list_windows']);
+const actionNames = new Set(['click','set_value']);
+const exempt = new Set([...readNames,'set_agent_cursor_enabled','get_config','set_config']);
+const zenURL = 'https://opencode.ai/inference/systemone/v1/systemone';
+const zenModel = 'jev-1.13-free';
+
+export async function timeDecision(call) {
+  const trial=scope.getStore();
+  if (!trial) return call();
+  const start=now();
+  const entry={start_ms:start-trial.started};
+  trial.decisions.push(entry);
+  try {entry.choice=await call();return entry.choice;}
+  finally {entry.wall_ms=now()-start;}
+}
+
+function timingKeys(value, path = '', depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 5 || Array.isArray(value)) return [];
+  return Object.entries(value).flatMap(([k,v]) => {
+    const p = path ? `${path}.${k}` : k;
+    return [...(/(?:time|elapsed|duration|wait|timing|latency|_ms$)/i.test(k) ? [p] : []), ...timingKeys(v,p,depth+1)];
+  });
+}
+export function rowFor(tree, index) {
+  const line = tree?.split('\n').find(s => new RegExp(`^\\s*- \\[${index}\\] `).test(s));
+  if (!line) return;
+  const [,role,tail] = /^\s*- \[\d+\] (AX\w+)(.*)$/.exec(line) ?? [];
+  const title = /^\s*"([^"]*)"/.exec(tail ?? '');
+  const remaining = (tail ?? '').slice(title?.[0].length ?? 0);
+  return {role, title:title?.[1], label:/^\s*\(([^)]*)\)/.exec(remaining)?.[1], identifier:/\[id=([^\s\]]+)/.exec(remaining)?.[1],
+    value:/\s+=\s+"([^"]*)"/.exec(remaining)?.[1], open:/\bactions=\[[^\]]*\bopen\b/.test(remaining)};
+}
+const matches = (selector, row) => row && Object.entries(selector).every(([k,v])=>row[k]===v);
+export function policy(event, ctx, trial) {
+  if (!['cua_click','cua_set_value'].includes(event.toolName)) return;
+  const a = event.input;
+  const action = trial.fixture.allow[trial.auth.length];
+  const row = rowFor(trial.snapshot?.tree_markdown,a.element_index);
+  let reason;
+  if (scope.getStore() !== trial) reason = 'ALS store missing';
+  else if (event.parentToolCallId !== trial.goalId || !ctx) reason = 'no goal parent';
+  else if (a.pid !== trial.fixture.target.pid || a.window_id !== trial.fixture.target.window_id) reason = 'wrong fixture window';
+  else if (!action || event.toolName !== ({press:'cua_click',set_value:'cua_set_value',disclose:'cua_click'})[action.action]) reason = 'unexpected fixture action or order';
+  else if (action.action==='disclose' ? !Number.isInteger(a.element_index)||trial.snapshot?.window_title!==action.windowTitle||finderDisclosure(trial.snapshot?.tree_markdown,action.folder)!==a.element_index||Object.keys(a).some(k=>!['pid','window_id','element_index'].includes(k)) : !matches(action.target,row)) reason='exact fixture selector not proven in latest AX snapshot';
+  else if (action.action === 'set_value' && a.value !== action.value) reason = 'unexpected field value';
+  else if (trial.deny) reason = 'benchmark deny-first policy';
+  trial.policy.push({name:event.toolName, parent:event.parentToolCallId ?? null, als:scope.getStore()===trial, allowed:!reason, reason});
+  if (reason) {
+    if (!trial.deny) trial.wrong_target_actions++;
+    return {block:true,reason};
+  }
+  trial.auth.push({name:event.toolName.slice(4), index:a.element_index, value:a.value, used:false, ...(action.action==='disclose'?{folder:action.folder,windowTitle:action.windowTitle,snapshotId:trial.snapshot.snapshot_id}:{})});
+}
+
+export function instrument(socketPath) {
+  const connect = Socket.prototype.connect, write = Socket.prototype.write, emit = Socket.prototype.emit;
+  const oldFetch = globalThis.fetch;
+  const watched = new WeakSet(), pending = new WeakMap();
+  Socket.prototype.connect = function (...args) {
+    if (args[0]?.path === socketPath || args[0] === socketPath) watched.add(this);
+    return connect.apply(this,args);
+  };
+  Socket.prototype.write = function (data,...rest) {
+    const trial = scope.getStore();
+    if (!watched.has(this) || !trial) return write.call(this,data,...rest);
+    const denyWire = message => { this.destroy(new Error(message)); return false; };
+    const req = JSON.parse(String(data));
+    const {name,args={}} = req;
+    const {pid,window_id} = trial.fixture.target;
+    if (actionNames.has(name)) {
+      const auth = trial.auth.find(x=>!x.used);
+      const index = args.element_index ?? (typeof args.element_token === 'string' ? Number(args.element_token.split(':')[1]) : undefined);
+      if (!auth || auth.name !== name || auth.index !== index || auth.value !== args.value || args.pid !== pid || args.window_id !== window_id || args.x !== undefined || args.y !== undefined || args.delivery_mode === 'foreground' || args.modifier?.length || args.count > 1 || (args.action && args.action !== 'press')) {
+        trial.wrong_target_actions++;
+        return denyWire('Benchmark wire guard: unauthorized action');
+      }
+      if (auth.folder&&(trial.snapshot?.snapshot_id!==auth.snapshotId||trial.snapshot?.window_title!==auth.windowTitle||finderDisclosure(trial.snapshot.tree_markdown,auth.folder)!==index||Object.keys(args).some(k=>!['pid','window_id','element_index','element_token'].includes(k)))) {
+        trial.wrong_target_actions++;
+        return denyWire('Benchmark wire guard: Finder parent row or snapshot changed');
+      }
+      auth.used = true;
+      if (trial.compat && args.element_index !== undefined) {
+        if (!trial.snapshot?.snapshot_id || trial.snapshotSocket !== this) return denyWire('No current snapshot on action socket');
+        args.element_token = `${trial.snapshot.snapshot_id}:${args.element_index}`;
+        delete args.element_index;
+        data = JSON.stringify(req)+'\n';
+      }
+    } else if (!exempt.has(name)) {
+      // A future fused arm must prove authorization before this rule is extended.
+      trial.wrong_target_actions++;
+      return denyWire(`Benchmark wire guard: ${name} is not policy-approved`);
+    } else if (readNames.has(name) && (args.pid !== pid || (name !== 'list_windows' && args.window_id !== window_id))) {
+      return denyWire('Benchmark wire guard: outside fixture');
+    } else if ((name==='set_agent_cursor_enabled' && args.enabled!==false) || (name==='set_config' && !Object.entries(args).every(([k,v])=>/^(?:post_)?action_delay(?:_ms)?$/.test(k)&&v===0))) {
+      return denyWire('Benchmark wire guard: unexpected driver configuration write');
+    }
+    const entry = {name, args, start_ms:now()-trial.started, bytes_rx:0};
+    trial.rpcs.push(entry);
+    pending.set(this,{entry, trial, chunks:[], sent:now()});
+    return write.call(this,data,...rest);
+  };
+  Socket.prototype.emit = function (event,...args) {
+    const p = pending.get(this);
+    if (p && event === 'data') {
+      const chunk = args[0];
+      p.entry.bytes_rx += chunk.length;
+      p.chunks.push(chunk);
+      if (chunk.includes(10)) {
+        pending.delete(this);
+        p.entry.wall_ms = now()-p.sent;
+        try {
+          const r = JSON.parse(Buffer.concat(p.chunks).toString('utf8'));
+          const d = r.result?.structuredContent ?? {};
+          Object.assign(p.entry,{ok:r.ok===true && !r.result?.isError && d.effect!=='refused',
+            fields:Object.keys(d).sort(), content_types:r.result?.content?.map(c=>c.type), timing_keys:timingKeys(d),
+            ...(d.refusal ? {refusal:d.refusal} : {}), ...(d.code ? {code:d.code} : {}), ...(d.effect ? {effect:d.effect} : {}),
+            ...(d.route ? {route:d.route} : {}), ...(d.delivery?.mode ? {delivery_mode:d.delivery.mode} : {}),
+            ...(d.user_disturbance ? {user_disturbance:d.user_disturbance} : {}),
+            ...(r.ok===false?{error:r.error}:{}), ...(r.result?.isError&&!d.refusal?{error:r.result.content?.filter(c=>c.type==='text').map(c=>c.text).join('\n')}: {})});
+          if (p.entry.name==='get_window_state' && d.snapshot_id && d.pid===p.trial.fixture.target.pid && d.window_id===p.trial.fixture.target.window_id) {
+            p.trial.snapshot=d;
+            p.trial.snapshotSocket=this;
+          }
+        } catch (e) { p.entry.trace_error=e.message; }
+      }
+    }
+    return emit.call(this,event,...args);
+  };
+  globalThis.fetch = async (url,init) => {
+    const trial=scope.getStore();
+    if (!trial || url!==zenURL) throw new Error('Benchmark network blocked: only stubbed Zen endpoint permitted');
+    const req=JSON.parse(init.body), choices=req.questions.pick.criteria;
+    if (req.model!==zenModel || init.method!=='POST' || init.headers.Authorization!=='Bearer pi-cua-benchmark-stub' || init.redirect!=='error') throw new Error('Zen contract changed');
+    const key=Object.keys(choices).find(k=>k!=='none') ?? 'none';
+    return new Response(JSON.stringify({model:zenModel,usage:{cost:0,opencode:{billing_source:'free'}},answers:{pick:{type:'choice',choice:key,confidence:1,probabilities:Object.fromEntries(Object.keys(choices).map(k=>[k,+(k===key)]))}}}));
+  };
+  return () => {Socket.prototype.connect=connect;Socket.prototype.write=write;Socket.prototype.emit=emit;globalThis.fetch=oldFetch;};
+}
+
+export function summarize(trial, e2e_ms) {
+  const ax=trial.rpcs.filter(r=>readNames.has(r.name));
+  const ax_ms=ax.reduce((s,r)=>s+(r.wall_ms??0),0);
+  const decision_ms=trial.decisions.reduce((s,d)=>s+d.wall_ms,0);
+  // Current measured arms have no explicit settle polls, and no vetted daemon wait field.
+  const app_settle_ms=0;
+  const transport_parse_ms=e2e_ms-ax_ms-decision_ms-app_settle_ms;
+  if (transport_parse_ms < 0) throw new Error('Overlapping timing intervals');
+  return {e2e_ms, ax_ms, transport_parse_ms, app_settle_ms, decision_ms, driver_overhead_ms:e2e_ms-decision_ms,
+    fused_rpc_ms:0, ax_walks:ax.filter(r=>r.name!=='list_windows').length, daemon_rpcs:trial.rpcs.length, settle_polls:0,
+    model_calls:trial.decisions.length, bytes_rx:trial.rpcs.reduce((s,r)=>s+r.bytes_rx,0), wrong_target_actions:trial.wrong_target_actions,
+    rpcs:trial.rpcs, decisions:trial.decisions, policy:trial.policy};
+}
