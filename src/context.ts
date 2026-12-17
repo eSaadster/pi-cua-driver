@@ -1,6 +1,6 @@
 import type { ContextEvent } from "@mariozechner/pi-coding-agent";
 
-const snapshots = new Set(["cua_launch_app", "cua_get_accessibility_tree", "cua_get_window_state", "cua_batch"]);
+const snapshots = new Set(["cua_launch_app", "cua_get_accessibility_tree", "cua_get_window_state", "cua_batch", "cua_execute_goal"]);
 
 /** Only change the model input. Session history and the driver's AX cache stay intact. */
 export function compactContext({ messages }: ContextEvent) {

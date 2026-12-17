@@ -1,4 +1,4 @@
-import { defineTool, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { runBatch } from "../src/batch.js";
@@ -6,6 +6,8 @@ import { callTool, validateSetup, type PermissionStatus } from "../src/client.js
 import { clearSnapshots, getWindowAX, launchWithAX, readWindow } from "../src/windows.js";
 import { closeDaemonConnection } from "../src/daemon.js";
 import { compactContext } from "../src/context.js";
+import { executeGoal } from "../src/goal.js";
+import { maxCandidates } from "../src/decision.js";
 import { discardRecording, performAction, replay, replayLegacy, runSkill, setRecording } from "../src/trajectory.js";
 
 function formatPermissions(p: PermissionStatus) {
@@ -449,7 +451,7 @@ const cuaReplayTrajectory = defineTool({
 	name: "cua_replay_trajectory",
 	label: "CUA Replay Trajectory",
 	executionMode: "sequential",
-	description: "Run a trusted skill.json with fresh AX selectors and no model calls between actions.",
+	description: "Run a trusted skill.json with fresh AX selectors. Opt into free Zen decisions for missing or ambiguous controls.",
 	promptSnippet: "Replay a recorded trajectory",
 	promptGuidelines: [
 		"Before multi-step GUI tasks check ~/.pi/cua-trajectories/. Replay a trusted matching workflow immediately after verifying targets, inputs and authorization.",
@@ -459,16 +461,17 @@ const cuaReplayTrajectory = defineTool({
 		path: Type.String({ description: "Path to a trusted trajectory directory containing skill.json" }),
 		args: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Values for {{name}} in text or value fields" })),
 		legacy: Type.Optional(Type.Boolean({ description: "Only for reviewed native, non-indexed turns with verified original IDs" })),
+		smart: Type.Optional(Type.Boolean({ description: "Send candidate control labels to OpenCode Zen when local matching fails. Default false." })),
 		delay_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, default: 0 })),
 		speed: Type.Optional(Type.Number({ description: "Legacy speed multiplier relative to 500 ms per turn", exclusiveMinimum: 0 })),
 	}),
 	async execute(_id, params, signal) {
 		const delay_ms = params.delay_ms ?? (params.speed ? Math.min(10000, Math.round(500 / params.speed)) : 0);
 		if (params.legacy) {
-			if (params.args) throw new Error("Legacy recordings do not support arguments.");
+			if (params.args || params.smart) throw new Error("Legacy recordings do not support arguments or smart replay.");
 			return replayLegacy(params.path, delay_ms, validateAction, signal);
 		}
-		return replay(params.path, params.args ?? {}, delay_ms, validateAction, signal);
+		return replay(params.path, params.args ?? {}, delay_ms, validateAction, signal, params.smart);
 	},
 });
 
@@ -575,15 +578,55 @@ const cuaBatch = defineTool({
 		delay_ms: Type.Optional(Type.Integer({ description: "Delay between actions in milliseconds", minimum: 0, maximum: 2147483647, default: 0 })),
 	}),
 	async execute(id, params, signal, _onUpdate, ctx) {
-		return runBatch(params, async (name, args) => {
-			const action = validateAction(name, args);
-			// Newer Pi hosts apply tool-call policies to nested invocations.
-			if (ctx && "executeTool" in ctx && typeof ctx.executeTool === "function") {
-				const { result, isError } = await ctx.executeTool(name, args, { signal });
-				return { ...result, details: result.details ?? {}, isError };
-			}
-			return action.execute(id, args, signal, undefined, ctx);
-		}, signal);
+		return runBatch(params, (name, args) => invokeAction(id, name, args, signal, ctx), signal);
+	},
+});
+
+async function invokeAction(id: string, name: string, args: Record<string, unknown>,
+	signal: AbortSignal | undefined, ctx: ExtensionContext,
+) {
+	const action = validateAction(name, args);
+	// Newer Pi hosts apply tool-call policies to nested invocations.
+	if (ctx && "executeTool" in ctx && typeof ctx.executeTool === "function") {
+		const { result, isError } = await ctx.executeTool(name, args, { signal });
+		return { ...result, details: result.details ?? {}, isError };
+	}
+	return action.execute(id, args, signal, undefined, ctx);
+}
+
+const SelectorParam = Type.Object({
+	role: Type.String({ minLength: 1, maxLength: 40 }),
+	title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+	label: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+	identifier: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+}, { additionalProperties: false });
+
+const cuaExecuteGoal = defineTool({
+	name: "cua_execute_goal",
+	label: "CUA Execute Goal",
+	executionMode: "sequential",
+	description: "Run a bounded navigation or form-preparation goal in one window. Free OpenCode Zen decisions select only approved controls until an exact completion condition is met.",
+	promptSnippet: "Choose among approved live controls for a multi-step GUI goal in one window",
+	promptGuidelines: [
+		"Use for authorized navigation or form preparation with genuine branching. Use cua_batch for known actions.",
+		"Only approve controls and text the user authorized. Keep credentials, private goals, submissions and irreversible actions out of the loop.",
+	],
+	parameters: Type.Object({
+		pid: PidParam,
+		window_id: WindowIdParam,
+		goal: Type.String({ minLength: 1, maxLength: 400, description: "Brief non-sensitive intent sent to OpenCode Zen" }),
+		allow: Type.Array(Type.Union([
+			Type.Object({ action: Type.Literal("press"), target: SelectorParam }, { additionalProperties: false }),
+			Type.Object({ action: Type.Literal("set_value"), target: SelectorParam, value: Type.String({ maxLength: 2000 }) }, { additionalProperties: false }),
+		]), { minItems: 1, maxItems: maxCandidates, description: "Exact user-authorized controls and fixed optional field values. Each approved action can run once." }),
+		done: Type.Object({
+			target: SelectorParam,
+			value: Type.Optional(Type.String({ maxLength: 2000, description: "Exact AX value to check locally, when provided" })),
+		}, { additionalProperties: false }),
+		max_steps: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, default: 5 })),
+	}),
+	async execute(id, params, signal, _onUpdate, ctx) {
+		return executeGoal(params, (name, args, actionSignal) => invokeAction(id, name, args, actionSignal, ctx), signal);
 	},
 });
 
@@ -598,6 +641,7 @@ function isDuplicateToolConflict(error: unknown): boolean {
 
 const allTools = [
 	cuaBatch,
+	cuaExecuteGoal,
 	cuaLaunchApp,
 	cuaListApps,
 	cuaListWindows,
@@ -640,7 +684,7 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("cua-run", {
-		description: 'Run a trusted local GUI skill without an LLM: /cua-run <name> [{"key":"value"}]',
+		description: 'Run a trusted GUI skill: /cua-run [--smart] <name> [{"key":"value"}]',
 		handler: async (args, ctx) => {
 			try {
 				const result = await runSkill(args, validateAction, ctx.signal);

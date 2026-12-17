@@ -12,6 +12,10 @@ The extension sends a capped list of controls and nonempty static text. One Chro
 
 Run `/cua-run search {"city":"London"}` to replay a saved form workflow without a model call. The extension checks the live AX tree for each saved selector and stops if the target is missing or ambiguous.
 
+Add `--smart` to repair a renamed control. Smart replay asks OpenCode Zen's free `jev-1.13-free` model which live control matches the recorded one. It acts only when the answer is decisive and the control is safe to retarget.
+
+For branching navigation, `cua_execute_goal` runs the loop in one call. Pi approves exact controls, and free Zen decisions pick the next one until a local completion check passes.
+
 On socket connect, the extension disables the default agent cursor and clears any action delays reported by the daemon. Driver 0.5.5 reports no such delays.
 
 In a local test, `get_screen_size` took a median of 0.32 ms over a warm socket and 45.99 ms through the CLI. The test ran 25 calls per method on driver 0.5.5. It measured driver calls only.
@@ -95,6 +99,27 @@ A trajectory is a directory of recorded actions. **Recording saves input values,
 
 For a workflow with fixed inputs, use `/cua-run search`. Only `text` and `value` accept placeholders. The command checks all required arguments before the first action. The `cua_replay_trajectory` tool uses the same replay code.
 
+### Free decisions for branching UI
+
+Two features call OpenCode Zen's `jev-1.13-free` model. Each call sends a short `state` and up to 16 candidate labels. A live test returned in about 0.5 to 0.8 seconds.
+
+```json
+{
+  "pid": 123, "window_id": 456,
+  "goal": "Open the General settings",
+  "allow": [
+    {"action": "press", "target": {"role": "AXLink", "title": "Settings"}},
+    {"action": "press", "target": {"role": "AXTab", "title": "General"}}
+  ],
+  "done": {"target": {"role": "AXTab", "title": "General"}},
+  "max_steps": 5
+}
+```
+
+Set `CUA_OPENCODE_API_KEY` or `OPENCODE_API_KEY`. The extension also reuses `SYSTEM_ONE_API_KEY` when `SYSTEM_ONE_BASE_URL` points at OpenCode Zen. It pins the endpoint, model and zero cost, and stops if the reply reports a charge. Without a key, smart replay and goals fail before any action runs.
+
+The extension sends only the goal text and control labels. It does not send field values, screenshots or the raw AX tree. It rejects controls whose labels match credentials, submit, send, delete, payment or similar terms, and never retargets modified clicks. Treat window text as untrusted: a page can name a control to mislead a decision. Review `allow` before each run.
+
 The extension records each indexed target from the AX tree before the action. It saves the app bundle ID, window title and control selector in `skill.json`. The native turn files still contain the original arguments. Replay looks up the running app and checks the window before each action. It matches the role and saved title, label or identifier against a fresh, uncapped AX tree. If the match is missing or ambiguous, replay stops.
 
 Pixel actions and unnamed controls cannot produce a semantic workflow. Re-record older workflows that used numeric indices. For reviewed native recordings without indices, `cua_replay_trajectory` accepts `legacy: true`. Check the original process and window IDs before using that option.
@@ -111,7 +136,7 @@ If the connection drops after dispatch, the app may already have received the ac
 | --- | --- |
 | Find an app or window | `cua_launch_app`, `cua_list_apps`, `cua_list_windows` |
 | Read a window | `cua_get_accessibility_tree`, `cua_get_window_state`, `cua_screenshot`, `cua_zoom` |
-| Run a sequence | `cua_batch` |
+| Run a sequence | `cua_batch`, `cua_execute_goal` |
 | Click or scroll | `cua_click`, `cua_double_click`, `cua_right_click`, `cua_scroll` |
 | Enter text or send keys | `cua_set_value`, `cua_type_text`, `cua_type_text_chars`, `cua_press_key`, `cua_hotkey` |
 | Record or replay | `cua_set_recording`, `cua_get_recording_state`, `cua_replay_trajectory` |

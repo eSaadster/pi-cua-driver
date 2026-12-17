@@ -33,6 +33,10 @@ const setupRequests: Array<{ name: string; args: Record<string, unknown> }> = []
 const requests: Array<{ method: string; name: string; args: Record<string, unknown> }> = [];
 let connections = 0;
 let failAt = 0;
+let afterAction: (name: string) => void = () => {};
+const originalFetch = globalThis.fetch;
+const zen: Array<{ model: string; state: string; questions: { pick: { criteria: Record<string, null> } }; auth?: string | null; redirect?: unknown }> = [];
+let zenReply: (body: { state: string; questions: { pick: { criteria: Record<string, null> } } }) => unknown = () => { throw new Error("Unexpected Zen request") };
 const server = createServer((socket) => {
 	connections++;
 	createInterface({ input: socket }).on("line", (line) => {
@@ -46,6 +50,7 @@ const server = createServer((socket) => {
 			return socket.write('{"ok":false,"error":"bad request"}\n');
 		}
 		const failed = !setup && requests.length === failAt;
+		if (!setup && ["click", "set_value"].includes(request.name)) afterAction(request.name);
 		if (request.name === "start_recording") recordingDir = request.args.output_dir;
 		if (request.name === "stop_recording") recordingDir = undefined;
 		const windows = [{ pid: currentPid, window_id: currentWindow, title: "Form" }];
@@ -73,6 +78,13 @@ const server = createServer((socket) => {
 
 before(async () => {
 	process.env.HOME = dir;
+	for (const key of ["CUA_OPENCODE_API_KEY", "OPENCODE_API_KEY", "SYSTEM_ONE_API_KEY", "SYSTEM_ONE_BASE_URL"]) delete process.env[key];
+	globalThis.fetch = (async (url: string | URL | Request, init: RequestInit = {}) => {
+		assert.equal(String(url), "https://opencode.ai/inference/systemone/v1/systemone");
+		const body = JSON.parse(String(init.body));
+		zen.push({ ...body, auth: new Headers(init.headers).get("Authorization"), redirect: init.redirect });
+		return new Response(JSON.stringify({ model: body.model, ...zenReply(body) as object }), { status: 200 });
+	}) as typeof fetch;
 	process.env.CUADRIVER_PATH = cli;
 	await writeFile(cli, `#!/bin/sh
 if [ "$1" = status ]; then
@@ -103,10 +115,15 @@ beforeEach(() => {
 	currentTree = tree;
 	config = {};
 	failAt = 0;
+	afterAction = () => {};
+	zen.length = 0;
+	zenReply = () => { throw new Error("Unexpected Zen request") };
+	for (const key of ["CUA_OPENCODE_API_KEY", "OPENCODE_API_KEY", "SYSTEM_ONE_API_KEY", "SYSTEM_ONE_BASE_URL"]) delete process.env[key];
 });
 
 after(async () => {
 	process.env.HOME = originalHome;
+	globalThis.fetch = originalFetch;
 	closeDaemonConnection();
 	server.close();
 	await rm(dir, { recursive: true, force: true });
@@ -287,6 +304,144 @@ test("legacy replay is explicit and never sends recorded element indices", async
 	assert.deepEqual(requests.map(({ name, args }) => [name, args]), [
 		["replay_trajectory", { dir: path, delay_ms: 0, stop_on_error: true }],
 	]);
+});
+
+test("smart replay repairs a renamed or shifted control only with opt-in, a free reply and a decisive margin", async () => {
+	const path = join(dir, ".pi", "cua-trajectories", "renamed");
+	await execute("cua_launch_app", { name: "Test" });
+	await execute("cua_set_recording", { enabled: true, output_dir: path });
+	await execute("cua_batch", { ...target, actions: [{ tool: "cua_click", args: { element_index: 4 } }] });
+	await execute("cua_set_recording", { enabled: false });
+	const skill = JSON.parse(await readFile(join(path, "skill.json"), "utf8"));
+	assert.deepEqual(skill.steps[0].selector, { role: "AXButton", title: "Go", identifier: "go" });
+	// Phase 1: only unrelated controls. Phase 2: the recorded control reappears under a new name.
+	currentTree = '- [7] AXButton "Submit order" [id=submit]\n- [91] AXButton "Continue" [id=next]\n- [92] AXButton "Cancel" [id=cancel]';
+	requests.length = 0;
+	await assert.rejects(execute("cua_replay_trajectory", { path }), /found 0/);
+	assert.equal(zen.length, 0, "exact replay never calls Zen");
+	zenReply = ({ state, questions }) => ({
+		usage: { cost: 0, opencode: { billing_source: "free" } },
+		answers: { pick: {
+			type: "choice", choice: "c0",
+			// Candidates are offered as criteria descriptions, so decide from those, not from `state`.
+			confidence: Object.values(questions.pick.criteria).some((label) => String(label).includes('"Go"')) ? 0.97 : 0.6,
+			// Decisive when the renamed control is present, otherwise a near tie that must abstain.
+			probabilities: Object.fromEntries((() => {
+				const ids = Object.keys(questions.pick.criteria);
+				const decisive = Object.values(questions.pick.criteria).some((label) => String(label).includes('"Go"'));
+				return ids.map((id) => [id, id === "c0" ? (decisive ? 0.95 : 0.45) : id === "none" ? 0.05 : +(decisive ? 0 : (0.5 / (ids.length - 2)).toFixed(4))]);
+			})()),
+		} },
+	});
+	process.env.CUA_OPENCODE_API_KEY = "test-key";
+	await assert.rejects(execute("cua_replay_trajectory", { path, smart: true }), /no confident replacement/);
+	assert.equal(requests.filter((r) => r.name === "click").length, 0, "sensitive Submit stays out of the shortlist");
+	assert.ok(!JSON.stringify(zen).includes("Submit"), "blocked labels never leave the machine");
+	currentTree = '- [91] AXButton "Continue" [id=next]\n- [93] AXButton "Go"';
+	await execute("cua_replay_trajectory", { path, smart: true });
+	const click = requests.find((r) => r.name === "click");
+	assert.deepEqual(click!.args, { pid: 100, window_id: 200, element_index: 93 });
+	assert.equal(zen.at(-1)?.model, "jev-1.13-free");
+	assert.equal(zen.at(-1)?.redirect, "error");
+	assert.ok(zen.every((call) => call.auth === "Bearer test-key"));
+	await commands.get("cua-run")!("--smart renamed", { ui: { notify() {} } });
+	assert.equal(requests.filter((r) => r.name === "click").length, 2);
+});
+
+test("Zen replies are rejected when they are paid, misrouted, malformed or undecided", async () => {
+	const path = join(dir, ".pi", "cua-trajectories", "reject");
+	await mkdir(path, { recursive: true });
+	await writeFile(join(path, "skill.json"), JSON.stringify({ version: 1, steps: [
+		{ tool: "cua_click", bundle_id: "test.app", window_title: "Form", selector: { role: "AXButton", title: "Go" }, args: {} },
+	] }));
+	currentTree = '- [91] AXButton "Continue" [id=next]\n- [92] AXButton "Cancel" [id=cancel]';
+	await execute("cua_launch_app", { name: "Test" });
+	requests.length = 0;
+	await assert.rejects(execute("cua_replay_trajectory", { path, smart: true }), /CUA_OPENCODE_API_KEY/);
+	process.env.SYSTEM_ONE_BASE_URL = "https://opencode.ai/zen";
+	process.env.SYSTEM_ONE_API_KEY = "shared-zen-key";
+	const pick = { type: "choice", choice: "c0", confidence: 0.99, probabilities: { c0: 0.9, c1: 0.05, none: 0.05 } };
+	const good = { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick } };
+	const variants: Array<[Record<string, unknown>, RegExp]> = [
+		[{ ...good, model: "jev-1.14" }, /pinned free model/],
+		[{ ...good, usage: { cost: 0.0004 } }, /pinned free model/],
+		[{ ...good, usage: { cost: 0 } }, /pinned free model/],
+		[{ ...good, answers: { pick: { ...pick, choice: "c7" } } }, /invalid choice/],
+		[{ ...good, answers: { pick: { ...pick, probabilities: { c0: 0.5, c1: 0.1, none: 0.1 } } } }, /invalid choice probabilities/],
+		[{ ...good, answers: { pick: { ...pick, probabilities: { c0: 0.55, c1: 0.4, none: 0.05 } } } }, /no confident replacement/],
+		[{ ...good, answers: { pick: { ...pick, choice: "none", probabilities: { c0: 0.2, c1: 0.1, none: 0.7 } } } }, /no confident replacement/],
+	];
+	for (const [reply, pattern] of variants) {
+		zenReply = () => reply;
+		await assert.rejects(execute("cua_replay_trajectory", { path, smart: true }), pattern);
+	}
+	assert.ok(zen.every((call) => call.auth === "Bearer shared-zen-key"));
+	assert.equal(requests.filter((r) => r.name === "click").length, 0);
+});
+
+test("cua_execute_goal follows free decisions over approved controls, verifies completion locally and stops safely", async () => {
+	const allow = [
+		{ action: "press", target: { role: "AXLink", title: "Settings" } },
+		{ action: "press", target: { role: "AXTab", title: "General" } },
+		{ action: "set_value", target: { role: "AXTextField", label: "City" }, value: "Oslo" },
+	];
+	const done = { target: { role: "AXStaticText" }, value: "Saved Oslo" };
+	const screens = ['[3] AXLink "Settings"', '[8] AXTab "General"', '[9] AXTextField (City) = ""', '[10] AXStaticText = "Saved Oslo"'];
+	let step = 0;
+	currentTree = screens[0];
+	afterAction = () => { currentTree = screens[++step]; };
+	requests.length = 0;
+	process.env.OPENCODE_API_KEY = "opencode-key";
+	zenReply = ({ state, questions }) => {
+		const ids = Object.keys(questions.pick.criteria);
+		// The mock sees the goal and completed actions, so pick by what has already run.
+		const completed: string[] = JSON.parse(state).completed.map((step: { target: string }) => step.target);
+		const choice = !completed.length ? "a0" : completed.length === 1 ? "a1" : "a2";
+		return { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice, confidence: 0.99,
+			probabilities: Object.fromEntries(ids.map((id) => [id, id === choice ? 0.93 : +(0.07 / (ids.length - 1)).toFixed(4)])) } } };
+	};
+	const result = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
+	assert.equal(result.details.status, "done", JSON.stringify(result.content));
+	assert.equal(result.details.completed, 3);
+	assert.deepEqual(zen.map((call) => JSON.parse(call.state).completed.length), [0, 1, 2]);
+	const actions = () => requests.filter((r) => r.name !== "get_window_state").map(({ name, args }) => [name, args.element_index, args.value]);
+	assert.deepEqual(actions(), [["click", 3, undefined], ["click", 8, undefined], ["set_value", 9, "Oslo"]]);
+	// Advance the fake window after each dispatched action so the loop sees progress.
+
+	// The caller's own goal text may be sent; the set_value payload must never be.
+	// Only the goal text and control labels reach Zen. The set_value payload must never be serialized.
+	assert.deepEqual([...new Set(zen.map((call) => call.questions.pick.criteria.a2).filter(Boolean))],
+		['set_value {"role":"AXTextField","label":"City"}']);
+	assert.ok(zen.every((call) => !JSON.stringify(call).includes('"Oslo"')));
+	assert.deepEqual(JSON.parse(zen[0].state).completed, []);
+
+	currentTree = '[40] AXButton "Delete all" [id=delete]';
+	await assert.rejects(execute("cua_execute_goal", { ...target, goal: "x", allow: [{ action: "press", target: { role: "AXButton", title: "Delete all" } }], done }), /non-sensitive/);
+	await assert.rejects(execute("cua_execute_goal", { ...target, goal: "x", allow: [{ action: "press", target: { role: "AXTextField", title: "City" } }], done }), /Only navigation/);
+	assert.equal(Value.Check(tools.get("cua_execute_goal")!.parameters, { ...target, goal: "x", allow, done, max_steps: 0 }), false);
+	zen.length = 0;
+	requests.length = 0;
+	currentTree = screens[0];
+	zenReply = ({ questions }) => { const ids = Object.keys(questions.pick.criteria); return { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "none", confidence: 0.5,
+		probabilities: Object.fromEntries(ids.map((id) => [id, +(1 / ids.length).toFixed(4)])) } } }; };
+	const stopped = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
+	assert.equal(stopped.isError, true);
+	assert.equal(stopped.details.error, "no confident next action");
+	assert.match(stopped.content[0].type === "text" ? stopped.content[0].text : "", /\[3\] AXLink "Settings"/);
+	assert.deepEqual(actions(), []);
+});
+
+test("cua_execute_goal reports the window and marks the action unverified if dispatch fails", async () => {
+	currentTree = '[3] AXLink "Settings"\n[4] AXLink "Other"';
+	process.env.CUA_OPENCODE_API_KEY = "k";
+	zenReply = ({ questions }) => { const ids = Object.keys(questions.pick.criteria); return { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a0", confidence: 0.99,
+		probabilities: { a0: 0.95, ...Object.fromEntries(ids.filter((i) => i !== "a0").map((id) => [id, +(0.05 / (ids.length - 1)).toFixed(4)])) } } } }; };
+	requests.length = 0; failAt = 3;
+	const result = await execute("cua_execute_goal", { ...target, goal: "Open settings", allow: [{ action: "press", target: { role: "AXLink", title: "Settings" } }], done: { target: { role: "AXStaticText", title: "Done" } } });
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.attempted_unverified, true);
+	assert.match(String(result.details.error), /AX write failed/);
+	assert.deepEqual(requests.filter((r) => r.name !== "get_window_state").map((r) => [r.name, r.args.element_index]), [["click", 3]]);
 });
 
 test("concurrent calls receive their own replies; driver errors and lost replies never retry", async () => {

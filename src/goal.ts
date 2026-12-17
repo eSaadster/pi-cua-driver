@@ -1,0 +1,98 @@
+import { compactAX, type AXNode, type Selector } from "./ax.js";
+import { checkResult } from "./batch.js";
+import type { CuaResult } from "./client.js";
+import { actionable, blockedTarget, labelOf, matchesSelector, supportedFor } from "./decision-targets.js";
+import { pickDecision } from "./decision.js";
+import { scanWindow } from "./windows.js";
+
+type Action = { target: Selector } & ({ action: "press" } | { action: "set_value"; value: string });
+interface Goal {
+	pid: number;
+	window_id: number;
+	goal: string;
+	allow: Action[];
+	done: { target: Selector; value?: string };
+	max_steps?: number;
+}
+
+type Invoke = (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<CuaResult>;
+
+function named(selector: Selector): boolean {
+	return !!(selector.title?.trim() || selector.label?.trim() || selector.identifier?.trim());
+}
+
+function visible(nodes: AXNode[], selector: Selector): AXNode | undefined {
+	const matches = nodes.filter((node) => matchesSelector(node, selector));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSignal): Promise<CuaResult> {
+	// A role-only completion selector is valid when that role is unique in the window.
+	if (!goal.done.target.role || goal.allow.some(({ target }) => !named(target))) {
+		throw new Error("Each goal selector needs a role and a title, label or identifier.");
+	}
+	if (goal.allow.some(({ target, action }) => blockedTarget(target) ||
+		!supportedFor(action === "press" ? "cua_click" : "cua_set_value", target.role))) {
+		throw new Error("Only navigation controls and non-sensitive field writes are allowed in a goal.");
+	}
+	const timeout = AbortSignal.timeout(25_000);
+	const runSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	const { pid, window_id, max_steps = 5 } = goal;
+	const used = new Set<number>();
+	let nodes: AXNode[] = [];
+	let attempted = false;
+
+	async function read() {
+		const snap = await scanWindow(pid, window_id, runSignal);
+		checkResult(snap.result);
+		nodes = snap.nodes;
+	}
+
+	function finished() {
+		const target = visible(nodes, goal.done.target);
+		return !!target && (goal.done.value === undefined || target.value === goal.done.value);
+	}
+
+	function result(status: "done" | "stopped", reason?: string): CuaResult {
+		const tree_markdown = compactAX(nodes);
+		const summary = `${status === "done" ? "Goal verified" : `Goal stopped: ${reason}`} (${used.size} actions completed).`;
+		const warning = attempted ? "\nThe last action may have run. Inspect the window before retrying." : "";
+		const details = { pid, window_id, status, completed: used.size, error: reason, attempted_unverified: attempted, tree_markdown };
+		return {
+			content: [{ type: "text", text: `${summary}${warning}\nCurrent AX tree:\n${tree_markdown || "(no controls)"}` }],
+			details, structuredContent: details, isError: status !== "done",
+		};
+	}
+
+	try {
+		await read();
+		while (!finished()) {
+			if (used.size >= max_steps) return result("stopped", "step limit reached");
+			const options = goal.allow.flatMap((action, i) => {
+				if (used.has(i)) return [];
+				const node = visible(nodes, action.target);
+				return node && actionable(node) && !blockedTarget(node) ? [{ id: `a${i}`, label: `${action.action} ${labelOf(action.target)}` }] : [];
+			});
+			if (!options.length) return result("stopped", "no unique approved control is available");
+			// Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
+			const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
+			const choice = await pickDecision(state, "Which currently available, approved action advances the stated goal right now?", options, runSignal);
+			if (!choice) return result("stopped", "no confident next action");
+			const i = Number(choice.slice(1));
+			const action = goal.allow[i];
+			await read();
+			if (finished()) break;
+			const node = visible(nodes, action.target);
+			if (!node || !actionable(node) || blockedTarget(node)) return result("stopped", "chosen control changed before dispatch");
+			const args = { pid, window_id, element_index: node.index, ...(action.action === "set_value" && { value: action.value }) };
+			attempted = true;
+			checkResult(await invoke(action.action === "press" ? "cua_click" : "cua_set_value", args, runSignal));
+			attempted = false;
+			used.add(i);
+			await read();
+		}
+		return result("done");
+	} catch (error) {
+		return result("stopped", signal?.aborted ? "cancelled" : timeout.aborted ? "time limit reached" : error instanceof Error ? error.message : String(error));
+	}
+}

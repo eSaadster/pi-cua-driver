@@ -8,6 +8,8 @@ import type { AXNode, Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import { callTool, type CuaResult } from "./client.js";
 import { scanWindow, recordedSelector, windowsFor } from "./windows.js";
+import { maxCandidates, pickDecision } from "./decision.js";
+import { actionable, blockedTarget, labelOf, matchesSelector, selectorOf, shortlist, supportedFor } from "./decision-targets.js";
 
 const text = Type.String({ minLength: 1 });
 const stepSchema = Type.Object({
@@ -60,8 +62,7 @@ function unique<T>(values: T[], target: string): T {
 export function resolveSelector(nodes: AXNode[], selector: Selector): number {
 	const { role, identifier, title, label } = selector;
 	if (!identifier && !title && !label) throw new Error(`Missing AX identifier, title or label for ${role}.`);
-	const matches = nodes.filter((n) => n.index !== undefined && n.role === role &&
-		(!identifier || identifier === n.identifier) && (!title || title === n.title) && (!label || label === n.label));
+	const matches = nodes.filter((n) => n.index !== undefined && matchesSelector(n, selector));
 	return unique(matches, `${role} ${identifier ?? title ?? label}`).index!;
 }
 
@@ -199,7 +200,27 @@ export async function replayLegacy(path: string, delay: number, validate: Valida
 	return callTool("replay_trajectory", { dir, delay_ms: delay, stop_on_error: true }, { signal, timeout: 120_000 });
 }
 
-export async function replay(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal): Promise<CuaResult> {
+async function smartTarget(pid: number, windowId: number, nodes: AXNode[], step: Step, signal?: AbortSignal): Promise<number> {
+	const selector = step.selector!;
+	if (!supportedFor(step.tool, selector.role) || blockedTarget(selector) ||
+		(step.tool === "cua_click" && (step.args.modifier || (step.args.count !== undefined && step.args.count !== 1) ||
+			(step.args.action !== undefined && step.args.action !== "press")))) {
+		throw new Error("Smart replay cannot retarget this action.");
+	}
+	const candidates = shortlist(nodes, selector, maxCandidates);
+	const choice = await pickDecision(`Recorded control: ${labelOf(selector)}`, "Which option is the same control as the recorded control, including a rename? Do not choose a merely related control.",
+		candidates.map((node, i) => ({ id: `c${i}`, label: labelOf(node) })), signal);
+	if (!choice) throw new Error("Smart replay found no confident replacement.");
+	const chosen = selectorOf(candidates[Number(choice.slice(1))]);
+	// The user may have changed the window while Zen was deciding. Do not use the old index.
+	const live = await scanWindow(pid, windowId, signal);
+	checkResult(live.result);
+	const index = resolveSelector(live.nodes, chosen);
+	if (!live.nodes.some((n) => n.index === index && actionable(n) && !blockedTarget(n))) throw new Error("Replacement is no longer actionable.");
+	return index;
+}
+
+export async function replay(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false): Promise<CuaResult> {
 	if (recording) throw new Error("Stop the active recording before replay.");
 	const file = join(directory(path), "skill.json");
 	const skill: unknown = JSON.parse(await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -211,6 +232,7 @@ export async function replay(path: string, params: Record<string, string>, delay
 	const steps = skill.steps.map((step) => prepare(step, params, unused, validate));
 	if (unused.size) throw new Error(`Unknown skill argument: ${[...unused].join(", ")}`);
 	const running = await apps(signal);
+	let decisionAttempts = 0;
 	for (const [i, step] of steps.entries()) {
 		signal?.throwIfAborted();
 		if (i && delay) await sleep(delay, undefined, { signal });
@@ -223,7 +245,13 @@ export async function replay(path: string, params: Record<string, string>, delay
 				const { result, nodes } = await scanWindow(pid, window_id, signal);
 				checkResult(result);
 				args.window_id = window_id;
-				args.element_index = resolveSelector(nodes, step.selector);
+				try {
+					args.element_index = resolveSelector(nodes, step.selector);
+				} catch (error) {
+					if (!smart) throw error;
+					if (++decisionAttempts > 5) throw new Error("Smart replay reached its decision limit.");
+					args.element_index = await smartTarget(pid, window_id, nodes, step, signal);
+				}
 			} else if (step.tool === "cua_scroll") {
 				args.window_id = window_id;
 			} else if (candidates.length !== 1) {
@@ -241,13 +269,13 @@ export async function replay(path: string, params: Record<string, string>, delay
 }
 
 export async function runSkill(command: string, validate: ValidateAction, signal?: AbortSignal): Promise<CuaResult> {
-	const match = /^([\w-][\w.-]*)(?:\s+(.+))?$/s.exec(command.trim());
-	if (!match) throw new Error('Usage: /cua-run <skill-name> [{"key":"value"}]');
-	const params: unknown = JSON.parse(match[2] ?? "{}");
+	const match = /^(?:(--smart)\s+)?([\w-][\w.-]*)(?:\s+(.+))?$/s.exec(command.trim());
+	if (!match) throw new Error('Usage: /cua-run [--smart] <skill-name> [{"key":"value"}]');
+	const params: unknown = JSON.parse(match[3] ?? "{}");
 	if (!Value.Check(Type.Record(Type.String(), Type.String()), params)) throw new Error("Use a JSON object of string arguments.");
-	const dir = join(root(), match[1]);
-	if (dirname(await realpath(join(dir, "skill.json"))) !== join(await realpath(root()), match[1])) {
+	const dir = join(root(), match[2]);
+	if (dirname(await realpath(join(dir, "skill.json"))) !== join(await realpath(root()), match[2])) {
 		throw new Error("The skill must be inside the trajectory directory.");
 	}
-	return replay(dir, params, 0, validate, signal);
+	return replay(dir, params, 0, validate, signal, Boolean(match[1]));
 }

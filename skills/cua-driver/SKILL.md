@@ -15,6 +15,7 @@ Before any multi-step GUI task, check `~/.pi/cua-trajectories/` for a matching w
 2. Check the matching workflow's `skill.json` against the requested actions, inputs and starting window. Never replay unreviewed actions.
 3. For an authorized match, call `cua_replay_trajectory({path:"~/.pi/cua-trajectories/search", args:{city:"London"}})` with the matching directory and arguments. Replay resolves each selector against fresh AX data. It stops if the target is missing or ambiguous. Check partial progress before retrying.
 4. For direct replay, the user can enter `/cua-run search {"city":"London"}` in Pi. This command runs the trusted workflow in TypeScript without a model call. The target app must already be running.
+5. If a control was renamed, use `cua_replay_trajectory({path, args, smart:true})` or `/cua-run --smart search`. Smart replay sends up to 16 candidate control labels to OpenCode Zen (`jev-1.13-free`). It acts only on a decisive answer, re-reads the window, and never retargets sensitive or modified clicks. Get permission first: window text leaves the machine.
 
 ## Record a new workflow
 
@@ -44,7 +45,9 @@ Start with the launch tree. For another window or a refresh, use `cua_get_access
 }
 ```
 
-End the batch before a navigation, dialog, menu expansion or other change that requires new indices. Verify each action or batch with an AX read. Check the intended change, not just the success flag. On a batch error, use the returned AX tree to resume at the failed step. If the window closed, resolve the new window first.
+End the batch before a navigation, dialog, menu expansion or other change that requires new indices.
+
+When the next step depends on what the app shows, use one `cua_execute_goal` call instead of many turns. Pass the window, a short non-sensitive `goal`, an `allow` list of exact approved controls (press or set_value with fixed values), and a `done` condition checked locally against the live AX tree. Free Zen decisions choose only among currently visible approved controls. Each approved action runs at most once. The loop stops at the step limit, on an undecided answer, or when no unique approved control is visible, and returns the current AX tree. Never include credentials, submissions, deletions or payments in `allow`. Verify each action or batch with an AX read. Check the intended change, not just the success flag. On a batch error, use the returned AX tree to resume at the failed step. If the window closed, resolve the new window first.
 
 **Only if the target AX tree is empty**, retry AX once for Chromium or Electron. If it stays empty (for example, a canvas or custom WebView), use `cua_screenshot({pid, window_id})`. Use window-local pixels from that image, measured from the top left. Never use vision or SoM for routine inspection. Chromium pixel right-clicks can act as left-clicks.
 
