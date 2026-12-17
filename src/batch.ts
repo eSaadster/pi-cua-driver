@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { callTool, getWindowAX, type CuaResult } from "./client.js";
+import { callTool, type CuaResult } from "./client.js";
+import { getWindowAX } from "./windows.js";
 
 interface Batch {
 	pid?: number;
@@ -10,7 +11,7 @@ interface Batch {
 
 type Invoke = (tool: string, args: Record<string, unknown>) => Promise<CuaResult>;
 
-function checkResult(result: CuaResult): void {
+export function checkResult(result: CuaResult): void {
 	if (result.isError || result.details.success === false || result.details.ok === false) {
 		const text = result.content.map((block) => block.type === "text" ? block.text : "").join("\n");
 		throw new Error(String(result.details.error ?? (text || "Driver action failed")));

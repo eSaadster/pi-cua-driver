@@ -125,11 +125,6 @@ function normalizeResult(parsed: unknown, raw = false): CuaResult {
 	};
 }
 
-/** The native get_accessibility_tree is desktop discovery, not a window's index cache. */
-export function getWindowAX(pid: number, window_id: number, signal?: AbortSignal): Promise<CuaResult> {
-	return callTool("get_window_state", { pid, window_id, capture_mode: "ax" }, { signal, timeout: 15_000, raw: true });
-}
-
 /**
  * Call a cua-driver management subcommand (serve, stop, status, list-tools, etc.)
  */

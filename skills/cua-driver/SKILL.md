@@ -5,28 +5,29 @@ description: Drive native macOS apps in the background without stealing focus or
 
 # Drive macOS apps with AX
 
-At session start, call `cua_set_agent_cursor_enabled({enabled:false})` once. If the user needs a visible cursor, minimize motion instead:
-`cua_set_agent_cursor_motion({glide_duration_ms:50, dwell_after_click_ms:0, arc_size:0, spring:1})`.
+The socket client disables the default agent cursor and clears supported action delays on connection. Skip manual setup.
 
 ## Find an app skill first
 
 Before any multi-step GUI task, check `~/.pi/cua-trajectories/` for a matching workflow. Each workflow has its own directory, such as `finder-sort-by-name-001/`.
 
-1. Resolve the requested app with `cua_launch_app({bundle_id})`. Reuse its `pid` and `windows`. Use `cua_list_windows({pid})` if necessary.
-2. **Always start window inspection with `cua_get_accessibility_tree({pid, window_id})`** or `cua_get_window_state({pid, window_id, mode:"ax"})`. Both populate the window's element cache without a screenshot.
-3. Match the requested outcome, inputs, app, window and starting state against the trusted recording. Check its `turn-*/action.json` files. Never replay unreviewed actions or assume that old IDs or indices still refer to the same controls. The recorder omits AX reads. Reject a recording if its targets cannot be verified from the current state.
-4. On an exact, authorized match, immediately call `cua_replay_trajectory({path:"~/.pi/cua-trajectories/finder-sort-by-name-001", delay_ms:0})` with the matching directory. The driver runs the turns without model calls. Verify the outcome with a fresh AX read. On failure, inspect partial progress before continuing. Never repeat completed side effects.
+1. Use `cua_launch_app({bundle_id})` once. Its `pid`, `window_id` and initial AX tree are ready to use. Check the selected title. If the app has no window yet, use `cua_list_windows({pid})`. Do not relaunch after an AX error.
+2. Check the matching workflow's `skill.json` against the requested actions, inputs and starting window. Never replay unreviewed actions.
+3. For an authorized match, call `cua_replay_trajectory({path:"~/.pi/cua-trajectories/search", args:{city:"London"}})` with the matching directory and arguments. Replay resolves each selector against fresh AX data. It stops if the target is missing or ambiguous. Check partial progress before retrying.
+4. For direct replay, the user can enter `/cua-run search {"city":"London"}` in Pi. This command runs the trusted workflow in TypeScript without a model call. The target app must already be running.
 
 ## Record a new workflow
 
 If nothing matches, offer to save the new workflow. **Record only with explicit user permission.** The driver saves action arguments, AX data and screenshots even with video off. Skip recording for sensitive data or a strict zero-capture task.
 
-1. Check `cua_get_recording_state({})`. Leave another session's recording alone.
+1. Leave another session's recording alone. The extension checks recording state before starting.
 2. Start with `cua_set_recording({enabled:true, output_dir:"~/.pi/cua-trajectories/<app>-<task>-<unique-id>"})`. Use a fresh directory because turn numbers restart at one.
 3. Execute the task below. Always stop your recording with `cua_set_recording({enabled:false})`, including on failure or cancellation.
-4. The driver saves turns in that directory. Report the path and any replay limitations. Do not treat a partial recording or a sequence with stale targets as reusable.
+4. Check the returned `skill_path`. Named controls use their role and title, label or identifier from the pre-action tree. Pixel actions and unnamed targets cannot produce a semantic skill. Re-record old indexed workflows. Never reuse stale indices from native turn files.
 
 ## Act on the AX tree
+
+Start with the launch tree. For another window or a refresh, use `cua_get_accessibility_tree({pid, window_id})` or `cua_get_window_state({pid, window_id, mode:"ax"})`. Only the latest tree stays in model context. If the tree is truncated, pass `query` with a role, label or identifier. A filtered result with no matches does not mean the window is empty.
 
 - Use `element_index` whenever available. Take indices from the latest AX read for the same `(pid, window_id)`. A new snapshot replaces the map.
 - Replace a field with `cua_set_value({pid, window_id, element_index, value})`. Insert text with `cua_type_text({pid, window_id, element_index, text})` via AXSelectedText. Use `cua_type_text_chars` only if Unicode input or required keystroke simulation cannot work through AX.
@@ -49,7 +50,7 @@ End the batch before a navigation, dialog, menu expansion or other change that r
 
 ## Keep the user's app in front
 
-- Launch only requested apps. Use `cua_launch_app({bundle_id, urls:[url]})` for a new browser window. Avoid `open`, `osascript activate`, `cliclick`, global input events and shortcuts that change focus or tabs (⌘L, ⌘⇧G, ⌘1–9, ⌘], ⌘[).
+- Launch only requested apps. Use `cua_launch_app({bundle_id, urls:[url]})` for a new browser window. Avoid `open`, `osascript activate`, `cliclick`, global input events and shortcuts that change focus or tabs (⌘L, ⌘⇧G, ⌘1-9, ⌘], ⌘[).
 - Use menu bars only when the target is already frontmost. Use `cua_click` with `action:"pick"` and read AX again for menu items.
 - On minimized windows, prefer a direct AX write or button press. Return and Space can fail silently.
 - Get explicit authorization before destructive actions, quitting an app or changing foreground focus. This also applies to batches and replays.

@@ -1,12 +1,12 @@
-import { mkdir, mkdtemp } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { defineTool, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import { runBatch } from "../src/batch.js";
-import { callTool, getWindowAX, validateSetup, type PermissionStatus } from "../src/client.js";
+import { callTool, validateSetup, type PermissionStatus } from "../src/client.js";
+import { clearSnapshots, getWindowAX, launchWithAX, readWindow } from "../src/windows.js";
 import { closeDaemonConnection } from "../src/daemon.js";
+import { compactContext } from "../src/context.js";
+import { discardRecording, performAction, replay, replayLegacy, runSkill, setRecording } from "../src/trajectory.js";
 
 function formatPermissions(p: PermissionStatus) {
 	return `Accessibility: ${p.accessibility ? "✅ granted" : "❌ not granted"}\nScreen Recording: ${p.screenRecording ? "✅ granted" : "❌ not granted"}`;
@@ -16,6 +16,7 @@ function formatPermissions(p: PermissionStatus) {
 const PidParam = Type.Number({ description: "Target process ID" });
 const WindowIdParam = Type.Number({ description: "Window ID from launch_app or list_windows" });
 const OptionalPid = Type.Optional(PidParam);
+const OptionalQuery = Type.Optional(Type.String({ description: "Filter compact AX rows by case-insensitive substring before truncation" }));
 const OptionalWindowId = Type.Optional(WindowIdParam);
 const OptionalElementIndex = Type.Optional(Type.Number({ description: "Element index from last get_window_state snapshot" }));
 const OptionalX = Type.Optional(Type.Number({ description: "X coordinate in window-local screenshot pixels" }));
@@ -29,12 +30,12 @@ const cuaLaunchApp = defineTool({
 	name: "cua_launch_app",
 	label: "CUA Launch App",
 	description:
-		"Launch an app by bundle_id or name. Idempotent — returns existing pid if already running. Hidden launch (no focus steal). Returns pid + windows array.",
+		"Launch an app in the background by bundle_id or name. Returns pid, windows, selected window_id and an initial AX tree in one call.",
 	promptSnippet: "Launch a macOS app by bundle_id in the background without stealing focus",
 	promptGuidelines: [
 		"Use cua_launch_app to start apps — it never steals focus or activates the target.",
 		"Prefer bundle_id over name (e.g. 'com.apple.finder' not 'Finder').",
-		"The returned windows array lets you skip a separate cua_list_windows call.",
+		"Use the returned window_id and AX indices immediately. Read again only for a different window, a missing tree or a changed layout.",
 		"For browsers, pass urls to open each in a new window: cua_launch_app({bundle_id, urls: ['https://...']}).",
 		"Never use 'open -a' or osascript to launch apps — they steal focus. Always use cua_launch_app.",
 	],
@@ -45,7 +46,7 @@ const cuaLaunchApp = defineTool({
 		arguments: Type.Optional(Type.Array(Type.String(), { description: "Arguments to pass to the app" })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("launch_app", params, { signal, timeout: 15_000 });
+		return launchWithAX(params, signal);
 	},
 });
 
@@ -89,18 +90,19 @@ const cuaGetWindowState = defineTool({
 	description: "Snapshot a window. Defaults to AX only; mode 'ax' populates element_index without a screenshot.",
 	promptSnippet: "Read window state, AX only by default",
 	promptGuidelines: [
-		"Start with cua_get_accessibility_tree or cua_get_window_state with mode 'ax'. Verify each action or stable batch with AX.",
+		"Use the launch snapshot first. Otherwise use cua_get_accessibility_tree or cua_get_window_state in ax mode. Verify each action or stable batch with AX.",
 		"A new snapshot replaces element indices for this pid and window_id. Refresh after navigation or layout changes.",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
 		window_id: WindowIdParam,
 		mode: Type.Optional(Type.Union([Type.Literal("ax"), Type.Literal("som"), Type.Literal("vision")], { default: "ax" })),
+		query: OptionalQuery,
 		image_out: Type.Optional(Type.String({ description: "Path to save an explicitly requested image" })),
 	}),
 	async execute(_id, params, signal) {
 		const { pid, window_id, mode = "ax", image_out } = params;
-		if (mode === "ax") return getWindowAX(pid, window_id, signal);
+		if (mode !== "vision") return readWindow(pid, window_id, signal, { mode, image_out, query: params.query });
 		return callTool("get_window_state", { pid, window_id, capture_mode: mode, screenshot_out_file: image_out }, { signal, raw: true });
 	},
 });
@@ -111,9 +113,9 @@ const cuaGetAccessibilityTree = defineTool({
 	description: "Read a window's AX tree and populate element_index without taking a screenshot.",
 	promptSnippet: "Start window inspection here: AX tree and clickable indices, no image",
 	promptGuidelines: ["Retry an empty Chromium or Electron AX tree once before falling back to pixels."],
-	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam }),
+	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam, query: OptionalQuery }),
 	async execute(_id, params, signal) {
-		return getWindowAX(params.pid, params.window_id, signal);
+		return getWindowAX(params.pid, params.window_id, signal, params.query);
 	},
 });
 
@@ -149,7 +151,7 @@ const cuaClick = defineTool({
 		modifier: Type.Optional(Type.Array(Type.String(), { description: "Modifier keys: cmd, shift, option, ctrl" })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("click", params, { signal });
+		return performAction("click", params, { signal });
 	},
 });
 
@@ -171,7 +173,7 @@ const cuaRightClick = defineTool({
 		modifier: Type.Optional(Type.Array(Type.String())),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("right_click", params, { signal });
+		return performAction("right_click", params, { signal });
 	},
 });
 
@@ -193,7 +195,7 @@ const cuaDoubleClick = defineTool({
 		modifier: Type.Optional(Type.Array(Type.String())),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("double_click", params, { signal });
+		return performAction("double_click", params, { signal });
 	},
 });
 
@@ -214,7 +216,7 @@ const cuaTypeText = defineTool({
 		element_index: OptionalElementIndex,
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("type_text", { ...params, delay_ms: 0 }, { signal });
+		return performAction("type_text", { ...params, delay_ms: 0 }, { signal });
 	},
 });
 
@@ -229,7 +231,7 @@ const cuaTypeTextChars = defineTool({
 		delay_ms: Type.Optional(Type.Number({ description: "Inter-key delay in ms", default: 0 })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("type_text", { ...params, delay_ms: params.delay_ms ?? 0 }, { signal, timeout: 60_000 });
+		return performAction("type_text", { ...params, delay_ms: params.delay_ms ?? 0 }, { signal, timeout: 60_000 });
 	},
 });
 
@@ -250,7 +252,7 @@ const cuaSetValue = defineTool({
 		value: Type.String({ description: "Value to set" }),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("set_value", params, { signal });
+		return performAction("set_value", params, { signal });
 	},
 });
 
@@ -273,7 +275,7 @@ const cuaPressKey = defineTool({
 		modifiers: Type.Optional(Type.Array(Type.String(), { description: "Modifiers: cmd, shift, option, ctrl" })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("press_key", params, { signal });
+		return performAction("press_key", params, { signal });
 	},
 });
 
@@ -293,7 +295,7 @@ const cuaHotkey = defineTool({
 		keys: Type.Array(Type.String(), { description: "Key combo, e.g. ['cmd', 'c'] or ['cmd', 'shift', 's']" }),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("hotkey", params, { signal });
+		return performAction("hotkey", params, { signal });
 	},
 });
 
@@ -318,7 +320,7 @@ const cuaScroll = defineTool({
 		element_index: OptionalElementIndex,
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("scroll", params, { signal });
+		return performAction("scroll", params, { signal });
 	},
 });
 
@@ -416,6 +418,7 @@ const cuaCheckPermissions = defineTool({
 const cuaSetRecording = defineTool({
 	name: "cua_set_recording",
 	label: "CUA Set Recording",
+	executionMode: "sequential",
 	description: "Start or stop trajectory recording with explicit permission. Saves inputs, AX data and screenshots.",
 	promptSnippet: "Record a new app workflow with permission",
 	promptGuidelines: [
@@ -426,14 +429,7 @@ const cuaSetRecording = defineTool({
 		output_dir: Type.Optional(Type.String({ description: "New workflow directory, default: unique directory under ~/.pi/cua-trajectories/" })),
 	}),
 	async execute(_id, params, signal) {
-		if (!params.enabled) return callTool("stop_recording", {}, { signal });
-		let output_dir = params.output_dir;
-		if (!output_dir) {
-			const root = join(homedir(), ".pi", "cua-trajectories");
-			await mkdir(root, { recursive: true, mode: 0o700 });
-			output_dir = await mkdtemp(join(root, "workflow-"));
-		}
-		return callTool("start_recording", { output_dir, record_video: false }, { signal });
+		return setRecording(params.enabled, params.output_dir, signal);
 	},
 });
 
@@ -452,20 +448,27 @@ const cuaGetRecordingState = defineTool({
 const cuaReplayTrajectory = defineTool({
 	name: "cua_replay_trajectory",
 	label: "CUA Replay Trajectory",
-	description: "Replay a recorded trajectory. element_index values don't survive across sessions.",
+	executionMode: "sequential",
+	description: "Run a trusted skill.json with fresh AX selectors and no model calls between actions.",
 	promptSnippet: "Replay a recorded trajectory",
 	promptGuidelines: [
 		"Before multi-step GUI tasks check ~/.pi/cua-trajectories/. Replay a trusted matching workflow immediately after verifying targets, inputs and authorization.",
-		"Recorded indices can go stale. Verify the result with AX and check for partial completion before retrying.",
+		"Check skill.json first. Replay resolves selectors in the running app. Check partial progress before retrying.",
 	],
 	parameters: Type.Object({
-		path: Type.String({ description: "Path to the trajectory directory" }),
+		path: Type.String({ description: "Path to a trusted trajectory directory containing skill.json" }),
+		args: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Values for {{name}} in text or value fields" })),
+		legacy: Type.Optional(Type.Boolean({ description: "Only for reviewed native, non-indexed turns with verified original IDs" })),
 		delay_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, default: 0 })),
 		speed: Type.Optional(Type.Number({ description: "Legacy speed multiplier relative to 500 ms per turn", exclusiveMinimum: 0 })),
 	}),
 	async execute(_id, params, signal) {
 		const delay_ms = params.delay_ms ?? (params.speed ? Math.min(10000, Math.round(500 / params.speed)) : 0);
-		return callTool("replay_trajectory", { dir: params.path, delay_ms, stop_on_error: true }, { signal, timeout: 120_000 });
+		if (params.legacy) {
+			if (params.args) throw new Error("Legacy recordings do not support arguments.");
+			return replayLegacy(params.path, delay_ms, validateAction, signal);
+		}
+		return replay(params.path, params.args ?? {}, delay_ms, validateAction, signal);
 	},
 });
 
@@ -475,13 +478,13 @@ const cuaSetAgentCursorEnabled = defineTool({
 	description: "Toggle the visual agent cursor overlay (triangle pointer that glides to click targets).",
 	promptSnippet: "Toggle agent cursor overlay on/off",
 	promptGuidelines: [
-		"At session start disable the agent cursor with enabled:false or minimize motion if the cursor must stay visible.",
+		"The socket client disables the agent cursor automatically. Enable it only when requested.",
 	],
 	parameters: Type.Object({
 		enabled: Type.Boolean({ description: "Enable or disable the cursor overlay" }),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("set_agent_cursor_enabled", params, { signal });
+		return await callTool("set_agent_cursor_enabled", { ...params, cursor_id: "default" }, { signal });
 	},
 });
 
@@ -501,7 +504,7 @@ const cuaSetAgentCursorMotion = defineTool({
 		dwell_after_click_ms: Type.Optional(Type.Number({ minimum: 0, maximum: 5000 })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("set_agent_cursor_motion", params, { signal });
+		return await callTool("set_agent_cursor_motion", { ...params, cursor_id: "default" }, { signal });
 	},
 });
 
@@ -513,7 +516,7 @@ const cuaGetAgentCursorState = defineTool({
 	promptGuidelines: [],
 	parameters: Type.Object({}),
 	async execute(_id, _params, signal) {
-		return await callTool("get_agent_cursor_state", {}, { signal });
+		return await callTool("get_agent_cursor_state", { cursor_id: "default" }, { signal });
 	},
 });
 
@@ -545,6 +548,14 @@ const batchActions = [
 	cuaPressKey, cuaHotkey, cuaScroll,
 ];
 
+function validateAction(name: string, args: Record<string, unknown>) {
+	const action = batchActions.find((tool) => tool.name === name);
+	if (!action) throw new Error(`Unsupported GUI action: ${name}`);
+	const issue = Value.Errors({ ...action.parameters, additionalProperties: false }, args).First();
+	if (issue) throw new Error(`Invalid ${name} arguments at ${issue.path}: ${issue.message}`);
+	return action;
+}
+
 const cuaBatch = defineTool({
 	name: "cua_batch",
 	label: "CUA Batch",
@@ -565,15 +576,12 @@ const cuaBatch = defineTool({
 	}),
 	async execute(id, params, signal, _onUpdate, ctx) {
 		return runBatch(params, async (name, args) => {
-			const action = batchActions.find((tool) => tool.name === name);
-			if (!action) throw new Error(`Unsupported batch action: ${name}`);
+			const action = validateAction(name, args);
 			// Newer Pi hosts apply tool-call policies to nested invocations.
 			if (ctx && "executeTool" in ctx && typeof ctx.executeTool === "function") {
 				const { result, isError } = await ctx.executeTool(name, args, { signal });
 				return { ...result, details: result.details ?? {}, isError };
 			}
-			const issue = Value.Errors({ ...action.parameters, additionalProperties: false }, args).First();
-			if (issue) throw new Error(`Invalid ${name} arguments at ${issue.path}: ${issue.message}`);
 			return action.execute(id, args, signal, undefined, ctx);
 		}, signal);
 	},
@@ -631,6 +639,18 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	pi.registerCommand("cua-run", {
+		description: 'Run a trusted local GUI skill without an LLM: /cua-run <name> [{"key":"value"}]',
+		handler: async (args, ctx) => {
+			try {
+				const result = await runSkill(args, validateAction, ctx.signal);
+				ctx.ui.notify(`Completed ${result.details.completed} actions.`, "info");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			}
+		},
+	});
+
 	// Register a /cua-status command for quick diagnostics
 	pi.registerCommand("cua-status", {
 		description: "Check cua-driver setup status (CLI, daemon, permissions)",
@@ -668,6 +688,8 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.on("context", compactContext);
+
 	// Session lifecycle
 	pi.on("session_start", async (_event, ctx) => {
 		if (!ctx.hasUI) return;
@@ -696,8 +718,14 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		try {
+			await discardRecording();
+		} catch (error) {
+			ctx.ui.notify(`Check the CUA recorder: ${error}`, "warning");
+		}
 		// Release our connection without stopping the shared daemon.
+		clearSnapshots();
 		closeDaemonConnection();
 	});
 }

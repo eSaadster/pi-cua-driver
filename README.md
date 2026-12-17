@@ -6,12 +6,17 @@ Pi first reads the form without taking a screenshot. It can then fill two fields
 
 ## What changed
 
-- **Window reads default to Accessibility (AX).** Pi gets the labels, values and indices of controls without capturing a PNG. The [skill](skills/cua-driver/SKILL.md) also tells Pi to disable or minimize cursor animation at session start.
-- **One model call can request several actions.** `cua_batch` runs them in order. By default, the extension adds no delay between actions.
-- **Pi can reuse a recorded workflow.** The skill checks `~/.pi/cua-trajectories/` before a multi-step task. A matching recording can run without a model call between steps.
-- **The extension reuses a Unix socket.** Each action still reaches the driver separately, but the extension avoids starting a CLI process for each one.
+Pi can launch an app and read its controls in one call. `cua_launch_app` returns the process ID, selected window ID and initial Accessibility (AX) tree. The form example below uses those indices to fill two fields and click Search in one batch.
 
-In a local test, `get_screen_size` took a median of **0.32 ms over a warm socket** and **45.99 ms through the CLI**. The test ran 25 calls per method with `cua-driver` 0.5.5. It measured the time for one driver call. It excluded model responses and the time an app takes to update its window.
+The extension sends a capped list of controls and nonempty static text. One Chrome snapshot fell from **12,585 to 1,068 tokens** (`o200k_base`). Pi sends the latest AX snapshot to the model and summarizes earlier snapshots. Your saved session history stays intact. macOS still walks the full tree.
+
+Run `/cua-run search {"city":"London"}` to replay a saved form workflow without a model call. The extension checks the live AX tree for each saved selector and stops if the target is missing or ambiguous.
+
+On socket connect, the extension disables the default agent cursor and clears any action delays reported by the daemon. Driver 0.5.5 reports no such delays.
+
+In a local test, `get_screen_size` took a median of 0.32 ms over a warm socket and 45.99 ms through the CLI. The test ran 25 calls per method on driver 0.5.5. It measured driver calls only.
+
+If Pi is already open, run `/reload`. If an older workflow stores numeric indices, record it again to create a `skill.json` for `/cua-run`.
 
 ## Install on macOS
 
@@ -41,7 +46,7 @@ In Pi, run `/cua-status` to check the installation, daemon and permissions. Then
 
 ## Example: fill two fields and click Search
 
-Suppose a search form has fields for a city and a street. Pi calls `cua_launch_app` to get the process ID (`pid`) and window ID (`window_id`). It then calls `cua_get_accessibility_tree` for that window. `cua_get_window_state` with `mode: "ax"` gives the same result.
+Suppose a search form has fields for a city and a street. One `cua_launch_app` call returns `pid`, `window_id`, the window list and `tree_markdown`. Check the selected window title before acting. If the app has no window yet, use `cua_list_windows` instead of launching it again.
 
 If the AX tree lists City as `[4]`, Street as `[5]` and Search as `[6]`, Pi can send this `cua_batch` request:
 
@@ -63,19 +68,36 @@ Use the IDs and indices from your window. Each AX read replaces the index map fo
 
 If the street field rejects the write, the batch stops at step 2. The city stays in the form, and Pi does not click Search. The error includes the failed step and a fresh AX tree if the window is still accessible. Check the current values before retrying.
 
-After a successful batch, Pi reads the AX tree to check the result. If the tree stays empty, as it can for a custom canvas, Pi can use `cua_screenshot` and window-local coordinates.
+After a batch, check the result with `cua_get_accessibility_tree` or `cua_get_window_state` in `ax` mode. If the unfiltered tree stays empty, use `cua_screenshot` for a custom canvas.
+
+### Find a control in a large window
+
+The extension removes group wrappers and limits the displayed tree to six levels, 64 rows and 3,500 characters. If a control falls outside that limit, request a new AX read with a case-insensitive `query`:
+
+```json
+{"pid": 123, "window_id": 456, "query": "Street"}
+```
+
+The driver filters the result before the extension applies the display limits. Each read replaces the previous index map.
 
 ## Record and replay an app workflow
 
 A trajectory is a directory of recorded actions. **Recording saves input values, AX data and screenshots, even with video off.** Keep passwords and sensitive content out of recordings.
 
-1. Ask Pi to record a new workflow. Pi checks `cua_get_recording_state` to avoid interrupting another recording.
-2. With your permission, Pi starts `cua_set_recording` with `enabled: true`. By default, the extension creates a new directory under `~/.pi/cua-trajectories/`.
-3. Pi performs the task and stops recording with `enabled: false`. The driver saves each action in a separate turn directory.
+1. Ask Pi to record the form workflow in `~/.pi/cua-trajectories/search/`. Use an empty directory.
+2. Pi starts `cua_set_recording` with your permission and stops it after the last action.
+3. Review `search/skill.json`. To reuse the form for another city, replace the literal city in `args.value` with `"{{city}}"`.
+4. Open the same form. Run this command in Pi:
 
-Before replay, Pi checks the saved actions against your request and the current window. The driver records actions but omits AX reads. A saved index can point to a different control after the app restarts or the window changes.
+```text
+/cua-run search {"city":"New York"}
+```
 
-If the targets still match, `cua_replay_trajectory` runs the saved actions in order and stops on the first error. If Pi cannot verify the targets, it must read the current controls and plan the actions again.
+For a workflow with fixed inputs, use `/cua-run search`. Only `text` and `value` accept placeholders. The command checks all required arguments before the first action. The `cua_replay_trajectory` tool uses the same replay code.
+
+The extension records each indexed target from the AX tree before the action. It saves the app bundle ID, window title and control selector in `skill.json`. The native turn files still contain the original arguments. Replay looks up the running app and checks the window before each action. It matches the role and saved title, label or identifier against a fresh, uncapped AX tree. If the match is missing or ambiguous, replay stops.
+
+Pixel actions and unnamed controls cannot produce a semantic workflow. Re-record older workflows that used numeric indices. For reviewed native recordings without indices, `cua_replay_trajectory` accepts `legacy: true`. Check the original process and window IDs before using that option.
 
 ## Connection failures
 
