@@ -78,7 +78,8 @@ async function captureStep(active: Recording, name: string, input: Args, signal?
 	const candidates = await windows(pid, signal);
 	const window = unique(candidates.filter((w) => window_id === undefined || w.window_id === window_id), "target window");
 	// delay_ms is a driver default for AX typing, not part of cua_type_text's Pi schema.
-	const chars = name === "type_text" && typeof args.delay_ms === "number" && args.delay_ms > 0;
+	// Keep an explicit delay (including 0) so replay reproduces the recorded keystrokes.
+	const chars = name === "type_text" && typeof args.delay_ms === "number";
 	if (name === "type_text" && !chars) delete args.delay_ms;
 	const step: Step = { tool: chars ? "cua_type_text_chars" : `cua_${name}`, bundle_id: app.bundle_id, window_title: window.title || undefined, args };
 	if (typeof element_index === "number") {
@@ -258,7 +259,8 @@ export async function replay(path: string, params: Record<string, string>, delay
 				throw new Error("Cannot safely route a focused keyboard action across multiple windows.");
 			}
 			const name = step.tool === "cua_type_text_chars" ? "type_text" : step.tool.slice(4);
-			if (name === "type_text") args.delay_ms ??= 0;
+			// Only send a delay the recording actually captured. Forcing 0 here made
+			// synthesized keystrokes fire in one burst and get dropped by terminals.
 			checkResult(await callTool(name, args, { signal }));
 		} catch (error) {
 			signal?.throwIfAborted();

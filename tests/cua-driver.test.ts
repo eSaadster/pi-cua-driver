@@ -217,6 +217,19 @@ test("socket setup clears only supported delays, once per fresh connection", asy
 	]);
 });
 
+test("typing leaves the driver's key delay unset unless the caller asks for one", async () => {
+	await execute("cua_type_text", { pid: 100, text: "hello" });
+	await execute("cua_type_text_chars", { pid: 100, text: "hello" });
+	await execute("cua_type_text_chars", { pid: 100, text: "hello", delay_ms: 0 });
+	await execute("cua_type_text", { pid: 100, text: "hello", delay_ms: 30 });
+	assert.deepEqual(requests.map(({ name, args }) => [name, args]), [
+		["type_text", { pid: 100, text: "hello" }],
+		["type_text", { pid: 100, text: "hello" }],
+		["type_text", { pid: 100, text: "hello", delay_ms: 0 }],
+		["type_text", { pid: 100, text: "hello", delay_ms: 30 }],
+	]);
+});
+
 test("launch chooses a titled window over overlays, combines AX and retries a cold window list", async () => {
 	const result = await execute("cua_launch_app", { name: "Test" });
 	assert.equal(result.details.window_id, 200);

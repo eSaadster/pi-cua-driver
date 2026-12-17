@@ -10,11 +10,9 @@ Pi can launch an app and read its controls in one call. `cua_launch_app` returns
 
 The extension sends a capped list of controls and nonempty static text. One Chrome snapshot fell from **12,585 to 1,068 tokens** (`o200k_base`). Pi sends the latest AX snapshot to the model and summarizes earlier snapshots. Your saved session history stays intact. macOS still walks the full tree.
 
-Run `/cua-run search {"city":"London"}` to replay a saved form workflow without a model call. The extension checks the live AX tree for each saved selector and stops if the target is missing or ambiguous.
+Run `/cua-run search {"city":"London"}` to replay a saved workflow in TypeScript, with no model call. The extension resolves each saved control against the live AX tree and stops if the target is missing or ambiguous.
 
-Add `--smart` to repair a renamed control. Smart replay asks OpenCode Zen's free `jev-1.13-free` model which live control matches the recorded one. It acts only when the answer is decisive and the control is safe to retarget.
-
-For branching navigation, `cua_execute_goal` runs the loop in one call. Pi approves exact controls, and free Zen decisions pick the next one until a local completion check passes.
+Two features call OpenCode Zen's free `jev-1.13-free` model for choices that depend on what the app shows. Smart replay repairs a renamed control. `cua_execute_goal` runs a branching navigation loop in one Pi call. Each call sends a short `state` and up to 16 candidate labels, and a live test returned in about 0.5 to 0.8 seconds.
 
 On socket connect, the extension disables the default agent cursor and clears any action delays reported by the daemon. Driver 0.5.5 reports no such delays.
 
@@ -48,7 +46,7 @@ In Pi, run `/cua-status` to check the installation, daemon and permissions. Then
 
 > List the buttons in the current Finder window. Keep my editor in front and do not take a screenshot.
 
-## Example: fill two fields and click Search
+## Fill a form with one batch
 
 Suppose a search form has fields for a city and a street. One `cua_launch_app` call returns `pid`, `window_id`, the window list and `tree_markdown`. Check the selected window title before acting. If the app has no window yet, use `cua_list_windows` instead of launching it again.
 
@@ -74,6 +72,15 @@ If the street field rejects the write, the batch stops at step 2. The city stays
 
 After a batch, check the result with `cua_get_accessibility_tree` or `cua_get_window_state` in `ax` mode. If the unfiltered tree stays empty, use `cua_screenshot` for a custom canvas.
 
+### Typing into terminals and custom-drawn apps
+
+`cua_type_text` asks the driver to write through AX (`kAXSelectedText`) and falls back to synthesized keystrokes when the app does not support that write. Terminal emulators (Ghostty, Terminal, iTerm2, cmux, Warp, kitty, WezTerm) render their own text. They expose no AX text field to write into, and the driver can still answer that text was inserted when nothing reached the terminal. A successful `cua_type_text` or `cua_type_text_chars` result is therefore **not proof that text arrived**. The same applies to custom-drawn editors and canvas WebViews.
+
+- Leave `delay_ms` unset or at the driver's default (30 ms) for terminal input. The extension no longer forces it to 0, because synthesized keystrokes sent in one burst are dropped by terminal apps. AX input fields ignore the delay.
+- Confirm delivery with `cua_screenshot` before sending more text or a Return key. Do not retry a large prompt blindly. A terminal can receive it twice.
+- Prefer the app's own CLI for terminals. In the failure that prompted this note, `cmux <directory>` opened the workspace correctly from a shell, while typing a long prompt into the cmux pane did not land. For a Claude Code or shell session, start it from the terminal's launch command or run it directly.
+- If you do type into a terminal, click its pane first so it has keyboard focus. Keystrokes posted to a backgrounded terminal with no focused window are discarded, and the driver does not report an error.
+
 ### Find a control in a large window
 
 The extension removes group wrappers and limits the displayed tree to six levels, 64 rows and 3,500 characters. If a control falls outside that limit, request a new AX read with a case-insensitive `query`:
@@ -84,7 +91,7 @@ The extension removes group wrappers and limits the displayed tree to six levels
 
 The driver filters the result before the extension applies the display limits. Each read replaces the previous index map.
 
-## Record and replay an app workflow
+## Record, replay and repair an app workflow
 
 A trajectory is a directory of recorded actions. **Recording saves input values, AX data and screenshots, even with video off.** Keep passwords and sensitive content out of recordings.
 
@@ -99,9 +106,15 @@ A trajectory is a directory of recorded actions. **Recording saves input values,
 
 For a workflow with fixed inputs, use `/cua-run search`. Only `text` and `value` accept placeholders. The command checks all required arguments before the first action. The `cua_replay_trajectory` tool uses the same replay code.
 
-### Free decisions for branching UI
+The extension records each indexed target from the AX tree before the action. It saves the app bundle ID, window title and control selector in `skill.json`. The native turn files still contain the original arguments. Replay looks up the running app and checks the window before each action. It matches the role and saved title, label or identifier against a fresh, uncapped AX tree. If the match is missing or ambiguous, replay stops.
 
-Two features call OpenCode Zen's `jev-1.13-free` model. Each call sends a short `state` and up to 16 candidate labels. A live test returned in about 0.5 to 0.8 seconds.
+Pixel actions and unnamed controls cannot produce a semantic workflow. Re-record older workflows that used numeric indices. For reviewed native recordings without indices, `cua_replay_trajectory` accepts `legacy: true`. Check the original process and window IDs before using that option.
+
+If an app update renames a control, add `--smart`: `/cua-run --smart search`. Smart replay sends up to 16 candidate control labels to Zen and asks which one matches the recorded control. It acts only on a decisive answer, re-reads the window before clicking, and never retargets sensitive or modified clicks. Exact matches never reach Zen.
+
+## Run a branching goal in one call
+
+Use `cua_execute_goal` when the next step depends on what the app shows. You approve exact controls up front. Zen picks among the approved controls that are currently visible until a completion check passes locally.
 
 ```json
 {
@@ -116,13 +129,15 @@ Two features call OpenCode Zen's `jev-1.13-free` model. Each call sends a short 
 }
 ```
 
-Set `CUA_OPENCODE_API_KEY` or `OPENCODE_API_KEY`. The extension also reuses `SYSTEM_ONE_API_KEY` when `SYSTEM_ONE_BASE_URL` points at OpenCode Zen. It pins the endpoint, model and zero cost, and stops if the reply reports a charge. Without a key, smart replay and goals fail before any action runs.
+Each approved action runs at most once. The loop stops at the step limit, on an undecided answer, or when no unique approved control is visible, and returns the current AX tree.
 
-The extension sends only the goal text and control labels. It does not send field values, screenshots or the raw AX tree. It rejects controls whose labels match credentials, submit, send, delete, payment or similar terms, and never retargets modified clicks. Treat window text as untrusted: a page can name a control to mislead a decision. Review `allow` before each run.
+Set `CUA_OPENCODE_API_KEY` or `OPENCODE_API_KEY`. The extension also reuses `SYSTEM_ONE_API_KEY` when `SYSTEM_ONE_BASE_URL` points at OpenCode Zen. Without a key, smart replay and goals fail before any action runs.
 
-The extension records each indexed target from the AX tree before the action. It saves the app bundle ID, window title and control selector in `skill.json`. The native turn files still contain the original arguments. Replay looks up the running app and checks the window before each action. It matches the role and saved title, label or identifier against a fresh, uncapped AX tree. If the match is missing or ambiguous, replay stops.
+### What reaches OpenCode
 
-Pixel actions and unnamed controls cannot produce a semantic workflow. Re-record older workflows that used numeric indices. For reviewed native recordings without indices, `cua_replay_trajectory` accepts `legacy: true`. Check the original process and window IDs before using that option.
+Only the goal text and control labels leave the machine. The extension never sends field values, screenshots or the raw AX tree. It pins the endpoint, model and zero cost, and stops if a reply reports a charge.
+
+It rejects controls whose labels match credentials, submit, send, delete, payment or similar terms. Window text is untrusted: a page can name a control to mislead a decision. Review `allow` before each run.
 
 ## Connection failures
 

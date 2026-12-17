@@ -48,10 +48,20 @@ export async function resolveCliPath(): Promise<string> {
 		cachedCliPath = stdout.trim();
 		return cachedCliPath;
 	} catch {
-		throw new Error(
-			"cua-driver not found on $PATH. Install it first:\n" +
-			'/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.sh)"',
-		);
+		// The upstream installer symlinks here by default. Pi sessions launched
+		// from GUI shells may not include ~/.local/bin on PATH, so use this
+		// fallback before reporting that cua-driver is missing.
+		const defaultLocalPath = `${process.env.HOME}/.local/bin/cua-driver`;
+		try {
+			await execFileAsync(defaultLocalPath, ["--version"], { timeout: 5000 });
+			cachedCliPath = defaultLocalPath;
+			return cachedCliPath;
+		} catch {
+			throw new Error(
+				"cua-driver not found on $PATH or ~/.local/bin. Install it first, or set CUADRIVER_PATH:\n" +
+				'/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.sh)"',
+			);
+		}
 	}
 }
 

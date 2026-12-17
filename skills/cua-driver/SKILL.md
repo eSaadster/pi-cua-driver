@@ -31,7 +31,8 @@ If nothing matches, offer to save the new workflow. **Record only with explicit 
 Start with the launch tree. For another window or a refresh, use `cua_get_accessibility_tree({pid, window_id})` or `cua_get_window_state({pid, window_id, mode:"ax"})`. Only the latest tree stays in model context. If the tree is truncated, pass `query` with a role, label or identifier. A filtered result with no matches does not mean the window is empty.
 
 - Use `element_index` whenever available. Take indices from the latest AX read for the same `(pid, window_id)`. A new snapshot replaces the map.
-- Replace a field with `cua_set_value({pid, window_id, element_index, value})`. Insert text with `cua_type_text({pid, window_id, element_index, text})` via AXSelectedText. Use `cua_type_text_chars` only if Unicode input or required keystroke simulation cannot work through AX.
+- Replace a field with `cua_set_value({pid, window_id, element_index, value})`. Insert text with `cua_type_text({pid, window_id, element_index, text})`. Use `cua_type_text_chars` only when Unicode input or required keystroke simulation cannot work through AX. Leave `delay_ms` unset; the extension no longer forces it to 0.
+- **Terminals and custom-drawn apps do not accept AX text writes.** Ghostty, Terminal, iTerm2, cmux, Warp and similar apps render their own text. The driver can report that text was inserted when the terminal still shows an empty prompt. A success reply is not delivery. Check with `cua_screenshot` before sending Return or retrying. Prefer the app's CLI or launch command for terminal work. For a terminal click its pane first; keystrokes posted to a backgrounded terminal with no focused window are discarded without an error.
 - Group known actions on a stable window into one `cua_batch`. Pass shared `pid` and `window_id` once. Leave `delay_ms` at zero unless the app needs time between actions.
 
 ```json

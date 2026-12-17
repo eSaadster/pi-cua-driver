@@ -204,21 +204,23 @@ const cuaDoubleClick = defineTool({
 const cuaTypeText = defineTool({
 	name: "cua_type_text",
 	label: "CUA Type Text",
-	description: "Type text via AXSelectedText write. Focuses element first. Use for standard text inputs.",
+	description: "Type text into a focused or element_index-targeted input. Uses AXSelectedText for standard controls and falls back to keystrokes in some apps.",
 	promptSnippet: "Type text into a focused or element_index-targeted input",
 	promptGuidelines: [
 		"Use cua_type_text for standard text input fields.",
 		"Use cua_type_text_chars only when Unicode input or keystroke simulation strictly requires it.",
 		"For replacing an entire field value, use cua_set_value instead.",
+		"AX text writes do not reach terminal emulators such as Ghostty, Terminal, iTerm, cmux or Warp, or other custom-drawn editors. The driver can report success and still type nothing. Check with cua_screenshot and prefer the app's CLI for terminals.",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
 		text: Type.String({ description: "Text to type" }),
 		window_id: Type.Optional(WindowIdParam),
 		element_index: OptionalElementIndex,
+		delay_ms: Type.Optional(Type.Integer({ description: "Inter-key delay for the driver's synthesized-keystroke fallback, 0-200 ms. Leave unset to use the driver's default (30 ms).", minimum: 0, maximum: 200 })),
 	}),
 	async execute(_id, params, signal) {
-		return performAction("type_text", { ...params, delay_ms: 0 }, { signal });
+		return performAction("type_text", params, { signal });
 	},
 });
 
@@ -227,13 +229,17 @@ const cuaTypeTextChars = defineTool({
 	label: "CUA Type Text Chars",
 	description: "Compatibility input for Unicode or keystroke fallback. Current drivers choose the fallback automatically.",
 	promptSnippet: "Unicode or keystroke fallback only; prefer cua_set_value or cua_type_text",
+	promptGuidelines: [
+		"This is the same type_text driver call as cua_type_text, with an explicit inter-key delay for the synthesized-keystroke fallback.",
+		"A success reply only means the driver made the call. Terminals and custom-drawn editors can ignore it; verify with cua_screenshot.",
+	],
 	parameters: Type.Object({
 		pid: PidParam,
 		text: Type.String({ description: "Text to type (Unicode-safe)" }),
-		delay_ms: Type.Optional(Type.Number({ description: "Inter-key delay in ms", default: 0 })),
+		delay_ms: Type.Optional(Type.Integer({ description: "Inter-key delay in ms for the synthesized-keystroke fallback. Leave unset to use the driver's default (30 ms).", minimum: 0, maximum: 200 })),
 	}),
 	async execute(_id, params, signal) {
-		return performAction("type_text", { ...params, delay_ms: params.delay_ms ?? 0 }, { signal, timeout: 60_000 });
+		return performAction("type_text", params, { signal, timeout: 60_000 });
 	},
 });
 
