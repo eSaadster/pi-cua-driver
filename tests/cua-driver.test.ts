@@ -36,6 +36,7 @@ let connections = 0;
 let failAt = 0;
 let afterAction: (name: string) => void = () => {};
 let tokenSnapshots = false;
+let mockScreenshots = false;
 let beforeRead = () => {};
 let failedFusedStep = false;
 function snapshot() {
@@ -78,7 +79,10 @@ const server = createServer((socket) => {
 		const ax = request.name === "get_window_state";
 		const result = {
 			isError: failed,
-			content: [{ type: "text", text: failed ? "AX write failed" : ax ? currentTree : "OK" }],
+			content: [
+				{ type: "text", text: failed ? "AX write failed" : ax ? currentTree : "OK" },
+				...(ax && mockScreenshots && request.args.include_screenshot !== false ? [{ type: "image", mimeType: "image/png", data: "AA==" }] : []),
+			],
 			structuredContent: responses[request.name] ?? { name: request.name },
 		};
 		const response = Buffer.from(JSON.stringify({ ok: true, result }) + "\n");
@@ -131,6 +135,7 @@ beforeEach(() => {
 	afterAction = () => {};
 	beforeRead = () => {};
 	tokenSnapshots = false;
+	mockScreenshots = false;
 	failedFusedStep = false;
 	clearSnapshots();
 	zen.length = 0;
@@ -554,6 +559,31 @@ test("fused navigation polls through changed loading trees until a control or th
 		"get_window_state", "get_window_state", "run_steps", "get_window_state",
 		"get_window_state", "run_steps", "get_window_state",
 	]);
+});
+
+test("modern capability opts out of screenshots on cold and warm AX reads only", async () => {
+	closeDaemonConnection();
+	config = { get_window_state: {} };
+	mockScreenshots = true;
+	for (let i = 0; i < 2; i++) {
+		const result = await execute("cua_get_accessibility_tree", target);
+		assert.deepEqual(result.content.map(({ type }) => type), ["text"]);
+		assert.deepEqual(requests.at(-1)?.args, { ...target, capture_mode: "ax", include_screenshot: false });
+	}
+	assert.deepEqual(setupRequests.map(({ name }) => name), ["set_agent_cursor_enabled", "get_config"]);
+	const som = await execute("cua_get_window_state", { ...target, mode: "som" });
+	assert.ok(som.content.some(({ type }) => type === "image"));
+	assert.deepEqual(requests.at(-1)?.args, { ...target, capture_mode: "som" });
+	const imageOut = join(dir, "explicit.png");
+	await execute("cua_get_window_state", { ...target, image_out: imageOut });
+	assert.deepEqual(requests.at(-1)?.args, { ...target, capture_mode: "ax", screenshot_out_file: imageOut });
+	await callTool("get_window_state", { ...target, capture_mode: "ax", include_screenshot: true });
+	assert.equal(requests.at(-1)?.args.include_screenshot, true);
+
+	closeDaemonConnection();
+	config = { get_window_state: null };
+	await execute("cua_get_accessibility_tree", target);
+	assert.deepEqual(requests.at(-1)?.args, { ...target, capture_mode: "ax" });
 });
 
 test("concurrent calls receive their own replies; driver errors and lost replies never retry", async () => {

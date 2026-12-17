@@ -4,10 +4,14 @@ import { Socket } from "node:net";
 // connection, but give concurrent callers separate sockets so replies cannot cross.
 let idle: Socket | undefined;
 let idlePath: string | undefined;
+const supportsIncludeScreenshot = new WeakSet<Socket>();
 
 export function closeDaemonConnection(): void {
-	idle?.destroy();
-	idle = undefined;
+	if (idle) {
+		supportsIncludeScreenshot.delete(idle);
+		idle.destroy();
+		idle = undefined;
+	}
 }
 
 export async function callDaemon(
@@ -61,6 +65,9 @@ export async function callDaemon(
 			}
 			if (setup === "config" && reply.ok) {
 				const config = reply.result?.structuredContent ?? {};
+				if (typeof config.get_window_state === "object" && config.get_window_state !== null) {
+					supportsIncludeScreenshot.add(socket);
+				}
 				const overrides: Record<string, number> = {};
 				for (const key of ["action_delay", "post_action_delay", "action_delay_ms", "post_action_delay_ms"]) {
 					if (typeof config[key] === "number" && config[key] > 0) overrides[key] = 0;
@@ -77,7 +84,14 @@ export async function callDaemon(
 		function send() {
 			setup = undefined;
 			sent = true;
-			socket.write(request);
+			// Modern drivers ignore capture_mode for screenshot capture. Learn the
+			// explicit flag from the existing setup reply, even on the first call.
+			if (supportsIncludeScreenshot.has(socket) && name === "get_window_state" && args.capture_mode === "ax" &&
+				!args.screenshot_out_file && args.include_screenshot === undefined) {
+				socket.write(JSON.stringify({ method: "call", name, args: { ...args, include_screenshot: false } }) + "\n");
+			} else {
+				socket.write(request);
+			}
 		}
 
 		function receive(chunk: Buffer) {
