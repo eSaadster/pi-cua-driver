@@ -1,101 +1,106 @@
-# @eSaadster/pi-cua-driver
+# pi-cua-driver
 
-CUA Driver computer-use tools for [Pi](https://pi.dev) — drive native macOS apps **in the background** without stealing focus, cursor, or Space.
+[Pi](https://pi.dev) can fill in a form in a background macOS window while you keep typing in your editor. The extension uses [cua-driver](https://github.com/trycua/cua/tree/main/libs/cua-driver) to target the app without moving your pointer.
 
-Built on top of [cua-driver](https://github.com/trycua/cua/tree/main/libs/cua-driver) from the [CUA project](https://cua.ai).
+Pi first reads the form without taking a screenshot. It can then fill two fields and click Search in one batch. A second window read lets Pi check the search results.
 
-## What it does
+## What changed
 
-- **Background automation** — click, type, scroll, and interact with any macOS app without it coming to the foreground
-- **No cursor warp** — the user's real cursor stays where it is
-- **AX + pixel addressing** — use element_index for reliable AX-dispatched actions, or pixel coordinates for canvas/WebView surfaces
-- **Per-pid event routing** — all keyboard and mouse events go to the named process, never leak to the frontmost app
-- **Batched actions**: run a sequence of GUI actions in one Pi call, with no delay by default
+- **Window reads default to Accessibility (AX).** Pi gets the labels, values and indices of controls without capturing a PNG. The [skill](skills/cua-driver/SKILL.md) also tells Pi to disable or minimize cursor animation at session start.
+- **One model call can request several actions.** `cua_batch` runs them in order. By default, the extension adds no delay between actions.
+- **Pi can reuse a recorded workflow.** The skill checks `~/.pi/cua-trajectories/` before a multi-step task. A matching recording can run without a model call between steps.
+- **The extension reuses a Unix socket.** Each action still reaches the driver separately, but the extension avoids starting a CLI process for each one.
 
-## Prerequisites
+In a local test, `get_screen_size` took a median of **0.32 ms over a warm socket** and **45.99 ms through the CLI**. The test ran 25 calls per method with `cua-driver` 0.5.5. It measured the time for one driver call. It excluded model responses and the time an app takes to update its window.
 
-1. Install cua-driver:
-   ```bash
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.sh)"
-   ```
+## Install on macOS
 
-2. Grant Accessibility and Screen Recording permissions to `CuaDriver.app` in System Settings → Privacy & Security.
+Install `cua-driver` with the upstream installer:
 
-## Install
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/trycua/cua/main/libs/cua-driver/scripts/install.sh)"
+```
+
+In System Settings > Privacy & Security, grant `CuaDriver.app` access to Accessibility and Screen Recording.
+
+Install the extension and skill for all Pi projects:
 
 ```bash
 pi install git:github.com/eSaadster/pi-cua-driver
 ```
 
-Or for project-local install:
+For the current project only, use this command instead:
+
 ```bash
 pi install -l git:github.com/eSaadster/pi-cua-driver
 ```
 
-## Tools
+In Pi, run `/cua-status` to check the installation, daemon and permissions. Then try a read-only task:
 
-| Tool | Description |
-|------|-------------|
-| `cua_get_accessibility_tree` | Read a window's AX tree and populate clickable indices without a screenshot |
-| `cua_get_window_state` | Read window state (`mode` defaults to `ax`) |
-| `cua_screenshot` | Capture a PNG if the target AX tree is empty |
-| `cua_batch` | Run ordered GUI actions and return the current AX tree on failure |
-| `cua_click` | Click by element_index or pixel coordinates |
-| `cua_right_click` | Right-click by element_index or pixel |
-| `cua_double_click` | Double-click by element_index or pixel |
-| `cua_type_text` | Type text via AXSelectedText |
-| `cua_type_text_chars` | Compatibility input for drivers with automatic keystroke fallback |
-| `cua_set_value` | Set field/slider value directly via AX |
-| `cua_press_key` | Press a key (with optional focus) |
-| `cua_hotkey` | Send modifier combo (e.g. Cmd+C) |
-| `cua_scroll` | Scroll by direction/amount |
-| `cua_move_cursor` | Move cursor to position |
-| `cua_launch_app` | Launch app by bundle_id or name (hidden, idempotent) |
-| `cua_list_apps` | List running/installed apps |
-| `cua_list_windows` | List windows for a pid |
-| `cua_get_cursor_position` | Get current cursor position |
-| `cua_get_screen_size` | Get screen dimensions |
-| `cua_get_config` | Get driver config |
-| `cua_set_config` | Set driver config (capture_mode, etc.) |
-| `cua_check_permissions` | Check Accessibility/Screen Recording grants |
-| `cua_set_recording` | Start/stop trajectory recording |
-| `cua_get_recording_state` | Check recording status |
-| `cua_replay_trajectory` | Replay a recorded trajectory |
-| `cua_set_agent_cursor_enabled` | Toggle agent cursor overlay |
-| `cua_set_agent_cursor_motion` | Configure cursor animation |
-| `cua_get_agent_cursor_state` | Get cursor overlay state |
-| `cua_zoom` | Zoom in/out on a region |
+> List the buttons in the current Finder window. Keep my editor in front and do not take a screenshot.
 
-## Batch a stable sequence
+## Example: fill two fields and click Search
 
-Read `cua_get_accessibility_tree` first. Use the returned indices and the same `pid` and `window_id` in `cua_batch`:
+Suppose a search form has fields for a city and a street. Pi calls `cua_launch_app` to get the process ID (`pid`) and window ID (`window_id`). It then calls `cua_get_accessibility_tree` for that window. `cua_get_window_state` with `mode: "ax"` gives the same result.
+
+If the AX tree lists City as `[4]`, Street as `[5]` and Search as `[6]`, Pi can send this `cua_batch` request:
 
 ```json
 {
   "pid": 123,
   "window_id": 456,
   "actions": [
-    {"tool": "cua_click", "args": {"element_index": 4}},
-    {"tool": "cua_set_value", "args": {"element_index": 5, "value": "hello"}},
-    {"tool": "cua_press_key", "args": {"key": "return"}}
+    {"tool": "cua_set_value", "args": {"element_index": 4, "value": "London"}},
+    {"tool": "cua_set_value", "args": {"element_index": 5, "value": "Baker Street"}},
+    {"tool": "cua_click", "args": {"element_index": 6}}
   ]
 }
 ```
 
-Actions can supply their own target IDs. `delay_ms` sets the pause between actions and defaults to `0`. Split the batch when the UI changes and you need new indices. A failure stops execution and reports the one-based step, error and current AX tree if available. Earlier actions are not rolled back.
+Use the IDs and indices from your window. Each AX read replaces the index map for that window. `cua_set_value` replaces a field in one write. To insert text at the current selection, use `cua_type_text`.
 
-## App skills
+**End the batch where the next action depends on the app.** For example, entering a city might open a list of suggestions. In that case, stop after the city field and read the AX tree again. A fixed `delay_ms` can give the app time to respond, but it cannot identify a new control.
 
-Store reusable trajectories under `~/.pi/cua-trajectories/`. Record only with permission: the driver saves inputs, AX data and screenshots. `cua_replay_trajectory` runs a trusted workflow without model calls between actions. Verify the starting state and targets first. Recordings omit AX reads, and indices can change between sessions.
+If the street field rejects the write, the batch stops at step 2. The city stays in the form, and Pi does not click Search. The error includes the failed step and a fresh AX tree if the window is still accessible. Check the current values before retrying.
 
-## Transport
+After a successful batch, Pi reads the AX tree to check the result. If the tree stays empty, as it can for a custom canvas, Pi can use `cua_screenshot` and window-local coordinates.
 
-The extension discovers the Unix socket with `cua-driver status` and reuses a connection to `cua-driver serve`. It falls back to `cua-driver call` if it cannot connect. After sending an action, it never retries through the CLI because the action might already have run.
+## Record and replay an app workflow
+
+A trajectory is a directory of recorded actions. **Recording saves input values, AX data and screenshots, even with video off.** Keep passwords and sensitive content out of recordings.
+
+1. Ask Pi to record a new workflow. Pi checks `cua_get_recording_state` to avoid interrupting another recording.
+2. With your permission, Pi starts `cua_set_recording` with `enabled: true`. By default, the extension creates a new directory under `~/.pi/cua-trajectories/`.
+3. Pi performs the task and stops recording with `enabled: false`. The driver saves each action in a separate turn directory.
+
+Before replay, Pi checks the saved actions against your request and the current window. The driver records actions but omits AX reads. A saved index can point to a different control after the app restarts or the window changes.
+
+If the targets still match, `cua_replay_trajectory` runs the saved actions in order and stops on the first error. If Pi cannot verify the targets, it must read the current controls and plan the actions again.
+
+## Connection failures
+
+The extension finds the Unix socket through `cua-driver status` and connects to `cua-driver serve`. If it cannot connect, it uses `cua-driver call`.
+
+If the connection drops after dispatch, the app may already have received the action. The extension reports the error without repeating the action through the CLI. Check the window before retrying a submission.
+
+## Tool reference
+
+| Task | Tools |
+| --- | --- |
+| Find an app or window | `cua_launch_app`, `cua_list_apps`, `cua_list_windows` |
+| Read a window | `cua_get_accessibility_tree`, `cua_get_window_state`, `cua_screenshot`, `cua_zoom` |
+| Run a sequence | `cua_batch` |
+| Click or scroll | `cua_click`, `cua_double_click`, `cua_right_click`, `cua_scroll` |
+| Enter text or send keys | `cua_set_value`, `cua_type_text`, `cua_type_text_chars`, `cua_press_key`, `cua_hotkey` |
+| Record or replay | `cua_set_recording`, `cua_get_recording_state`, `cua_replay_trajectory` |
+| Control the cursor overlay | `cua_set_agent_cursor_enabled`, `cua_set_agent_cursor_motion`, `cua_get_agent_cursor_state`, `cua_move_cursor` |
+| Check the display | `cua_get_screen_size`, `cua_get_cursor_position` |
+| Check permissions or configure the driver | `cua_check_permissions`, `cua_get_config`, `cua_set_config` |
 
 ## Development
 
-Run `npm run build` to compile TypeScript. Run `npm test` to build and test against a local mock daemon and CLI without controlling real apps.
+Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against a mock daemon and CLI. The tests do not control real apps.
 
 ## License
 
-MIT
+[MIT](LICENSE)
