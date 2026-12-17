@@ -1,160 +1,56 @@
 ---
 name: cua-driver
-description: Drive native macOS apps in the background via cua-driver — snapshot AX trees, click/type/scroll by element_index, verify via re-snapshot. Use when the user asks to operate, automate, or perform a GUI task in a real macOS application without stealing focus or cursor (e.g. "open a file in Finder", "fill a form in Safari", "click Save in Numbers"). Background-first — the user keeps typing in their editor while the agent drives another app.
+description: Drive native macOS apps in the background without stealing focus or moving the real pointer. Use for GUI tasks such as filling a form, opening a file in Finder, or replaying an app workflow.
 ---
 
-# cua-driver skill
+# Drive macOS apps with AX
 
-Orchestrates macOS app automation via the `cua-driver` tools. When a user asks to drive a native macOS app, follow this skill's loop rather than calling tools ad-hoc — the snapshot-before-action invariant is not optional and silently breaks if you skip it.
+At session start, call `cua_set_agent_cursor_enabled({enabled:false})` once. If the user needs a visible cursor, minimize motion instead:
+`cua_set_agent_cursor_motion({glide_duration_ms:50, dwell_after_click_ms:0, arc_size:0, spring:1})`.
 
-## The no-foreground contract
+## Find an app skill first
 
-**The user's frontmost app MUST NOT change.** This is the whole reason cua-driver exists. Users keep typing in their editor while an agent drives another app in the background.
+Before any multi-step GUI task, check `~/.pi/cua-trajectories/` for a matching workflow. Each workflow has its own directory, such as `finder-sort-by-name-001/`.
 
-Before running any shell command, ask: **"does this raise, activate, foreground, or make-key any app?"** If yes, don't run it.
+1. Resolve the requested app with `cua_launch_app({bundle_id})`. Reuse its `pid` and `windows`. Use `cua_list_windows({pid})` if necessary.
+2. **Always start window inspection with `cua_get_accessibility_tree({pid, window_id})`** or `cua_get_window_state({pid, window_id, mode:"ax"})`. Both populate the window's element cache without a screenshot.
+3. Match the requested outcome, inputs, app, window and starting state against the trusted recording. Check its `turn-*/action.json` files. Never replay unreviewed actions or assume that old IDs or indices still refer to the same controls. The recorder omits AX reads. Reject a recording if its targets cannot be verified from the current state.
+4. On an exact, authorized match, immediately call `cua_replay_trajectory({path:"~/.pi/cua-trajectories/finder-sort-by-name-001", delay_ms:0})` with the matching directory. The driver runs the turns without model calls. Verify the outcome with a fresh AX read. On failure, inspect partial progress before continuing. Never repeat completed side effects.
 
-Forbidden commands (every one activates the target):
-- **Every form of `open`** — `open -a`, `open -b`, `open <file>`, `open <url>` — always activates through LaunchServices.
-- `osascript -e 'tell application "X" to activate'`
-- `cliclick` — warps the real cursor.
-- `CGEventPost` with `cghidEventTap` targeting coordinates over another app's window.
-- **Focus-stealing shortcuts** — ⌘L in browsers (activates omnibox), ⌘⇧G in Finder.
-- **Tab-switching shortcuts** — ⌘1-9, ⌘], ⌘[ visibly flip tabs even on backgrounded apps.
+## Record a new workflow
 
-The only exception: `osascript activate` when the user **explicitly** asked for frontmost state ("bring Chrome to the front"). Always name the focus steal in your response.
+If nothing matches, offer to save the new workflow. **Record only with explicit user permission.** The driver saves action arguments, AX data and screenshots even with video off. Skip recording for sensitive data or a strict zero-capture task.
 
-**Prefer windows over tabs** in browsers. Use `cua_launch_app({bundle_id, urls: [url]})` — each URL opens in a new window with its own AX tree, all backgrounded.
+1. Check `cua_get_recording_state({})`. Leave another session's recording alone.
+2. Start with `cua_set_recording({enabled:true, output_dir:"~/.pi/cua-trajectories/<app>-<task>-<unique-id>"})`. Use a fresh directory because turn numbers restart at one.
+3. Execute the task below. Always stop your recording with `cua_set_recording({enabled:false})`, including on failure or cancellation.
+4. The driver saves turns in that directory. Report the path and any replay limitations. Do not treat a partial recording or a sequence with stale targets as reusable.
 
-## Defaults — prefer cua-driver tools over shell shims
+## Act on the AX tree
 
-| Intent | Use | Don't use |
-|---|---|---|
-| Open/launch an app | `cua_launch_app({bundle_id})` | `open -a`, `osascript 'tell app … to activate'` |
-| Find a pid | `cua_launch_app` (returns pid) or `cua_list_apps` | `pgrep`, `ps` |
-| Enumerate windows | `cua_list_windows({pid})` or `cua_launch_app` response | `osascript 'every window'` |
-| Click / type / scroll | `cua_click`, `cua_type_text`, `cua_scroll` | `osascript`, `cliclick` |
-| Screenshot | `cua_get_window_state` or `cua_screenshot` | `screencapture` |
-| Quit an app | Ask user first, then `cua_hotkey({pid, keys: ["cmd","q"]})` | `kill`, `killall` |
-| Hand a file/URL to an app | `cua_launch_app({bundle_id, urls:[path]})` | `open -a <App> <path>` |
+- Use `element_index` whenever available. Take indices from the latest AX read for the same `(pid, window_id)`. A new snapshot replaces the map.
+- Replace a field with `cua_set_value({pid, window_id, element_index, value})`. Insert text with `cua_type_text({pid, window_id, element_index, text})` via AXSelectedText. Use `cua_type_text_chars` only if Unicode input or required keystroke simulation cannot work through AX.
+- Group known actions on a stable window into one `cua_batch`. Pass shared `pid` and `window_id` once. Leave `delay_ms` at zero unless the app needs time between actions.
 
-## Prerequisites — check before starting
-
-1. `cua-driver` on `$PATH` (`which cua-driver`). If not found, point the user to the install script.
-2. Run `/cua-status` to check daemon and permissions. If either grant is missing, tell the user to grant Accessibility and Screen Recording in System Settings → Privacy & Security.
-
-## The core invariant — snapshot before AND after every action
-
-**Every action MUST be bracketed by `cua_get_window_state(pid, window_id)`:**
-
-- **Before** — the pre-action snapshot resolves the `element_index` you're about to use. Indices from previous turns are stale. The server replaces the element index map on every snapshot, keyed on `(pid, window_id)`. Skip this and element-indexed actions fail.
-- **After** — the post-action snapshot verifies the action landed. If nothing changed in the AX tree, the action probably failed silently — say so, don't assume success.
-
-## Capture modes
-
-| `capture_mode` | `cua_get_window_state` returns | Use for actions |
-|---|---|---|
-| **`som`** (default) | tree + screenshot | `element_index` preferred; pixel fallback |
-| **`ax`** | tree only (no PNG) | `element_index` only |
-| **`vision`** | PNG only (no tree) | pixel only |
-
-Switch with `cua_set_config({key: "capture_mode", value: "som"})`.
-
-## The canonical loop
-
-```
-cua_launch_app({bundle_id})
-  → pick window_id from the returned windows array
-  → cua_get_window_state({pid, window_id})
-    → [act]  # every action also takes pid + window_id
-  → cua_get_window_state({pid, window_id}) → verify
+```json
+{
+  "pid": 123, "window_id": 456,
+  "actions": [
+    {"tool":"cua_click", "args":{"element_index":4}},
+    {"tool":"cua_set_value", "args":{"element_index":5, "value":"hello"}},
+    {"tool":"cua_press_key", "args":{"key":"return"}}
+  ]
+}
 ```
 
-### 1. Resolve target — always via cua_launch_app
+End the batch before a navigation, dialog, menu expansion or other change that requires new indices. Verify each action or batch with an AX read. Check the intended change, not just the success flag. On a batch error, use the returned AX tree to resume at the failed step. If the window closed, resolve the new window first.
 
-Always start with `cua_launch_app`, whether or not the app is already running. It's idempotent and gives you the pid + windows in one call.
+**Only if the target AX tree is empty**, retry AX once for Chromium or Electron. If it stays empty (for example, a canvas or custom WebView), use `cua_screenshot({pid, window_id})`. Use window-local pixels from that image, measured from the top left. Never use vision or SoM for routine inspection. Chromium pixel right-clicks can act as left-clicks.
 
-- `cua_launch_app({bundle_id: "com.apple.finder"})` — preferred
-- `cua_launch_app({name: "Calculator"})` — fallback
+## Keep the user's app in front
 
-### 2. Snapshot and act by element_index
-
-Call `cua_get_window_state({pid, window_id})`. In som mode (default) the response carries:
-
-- **tree_markdown** — every actionable element tagged `[N]`. That `N` is the `element_index`.
-- **screenshot** — window screenshot for visual context.
-
-**Reason over both the tree AND the screenshot** — they're complementary:
-- The tree tells you *what's clickable* (roles, labels, element_index).
-- The screenshot tells you *which one* (visual context disambiguates similar labels).
-
-### 3. Dispatch table
-
-| Intent | Tool |
-|---|---|
-| Left click | `cua_click({pid, window_id, element_index})` |
-| Double-click | `cua_double_click({pid, window_id, element_index})` |
-| Right click | `cua_right_click({pid, window_id, element_index})` |
-| Type text | `cua_type_text({pid, text, window_id, element_index})` |
-| Type Unicode | `cua_type_text_chars({pid, text})` — for Chromium/Electron |
-| Set value | `cua_set_value({pid, window_id, element_index, value})` |
-| Scroll | `cua_scroll({pid, direction, amount})` |
-| Press key | `cua_press_key({pid, key, modifiers})` |
-| Send shortcut | `cua_hotkey({pid, keys: ["cmd", "c"]})` |
-| Pixel click | `cua_click({pid, x, y})` — canvas/WebView fallback |
-
-### 4. Re-snapshot and verify — mandatory
-
-Always call `cua_get_window_state` after the action. Check the AX tree diff. If nothing changed, the action likely failed silently — tell the user.
-
-## Pixel-coordinate clicks
-
-For surfaces the AX tree doesn't reach (canvas, video, WebGL, custom-drawn controls):
-
-1. `cua_get_window_state({pid, window_id})` to get the screenshot
-2. Pick the target pixel from the screenshot (window-local, top-left origin, y-down)
-3. `cua_click({pid, x, y})` — optionally pass `window_id` to anchor the coordinate conversion
-
-Pixel coordinates match the screenshot at default `max_image_dimension` (1568px long-side) — no scaling math needed.
-
-## Menu bars — only when frontmost
-
-**Only drive the menu bar (AXMenuBarItem) when the target app is already frontmost.** When backgrounded, use in-window `element_index` or pixel clicks instead. Two reasons:
-
-1. Menu items go DISABLED when their app isn't key window — silent no-ops.
-2. macOS renders the menu bar for the frontmost app — visually confusing.
-
-Menu flow (frontmost only):
-1. Find `[N] AXMenuBarItem "Menu Name"` in tree
-2. `cua_click({pid, element_index: N, action: "pick"})` — menu items use AXPick
-3. Re-snapshot — expanded items now have element_index values
-4. Click the target item
-
-## Web apps (Chrome, Electron, Safari, etc.)
-
-Chromium/Electron apps need special handling:
-
-- **Sparse AX tree?** Retry `cua_get_window_state` once — first call triggers AX population.
-- **Navigate to URL:** Use `cua_launch_app({bundle_id, urls: [url]})` — fully backgrounded.
-- **Don't ⌘L** — it steals focus even on backgrounded pids. Use `cua_set_value` on the omnibox element instead.
-- **Pixel right-click on Chromium coerces to left** — use `element_index` for AX-addressable targets.
-- **type_text silently drops** on some web inputs — use `cua_type_text_chars` instead.
-- **Minimized windows:** Return/Space keyboard commits silently no-op. Use `cua_set_value` or click a submit button instead.
-
-## Common errors
-
-| Error | Fix |
-|---|---|
-| `No cached AX state for pid X window_id W` | Call `cua_get_window_state` with same (pid, window_id) first |
-| `Invalid element_index N` | Re-snapshot — indices are stale |
-| `window_id W belongs to pid P, not …` | Use `cua_list_windows` to get correct windows |
-| `AX action AXPress failed` | Try `show_menu`, `confirm`, `cancel`, or `pick` |
-| System beep on `cua_press_key` | Window minimized — use `cua_set_value` instead |
-| Permission errors | Run `/cua-status` and grant in System Settings |
-
-## Things to avoid
-
-- **Never** reuse an `element_index` across re-snapshots.
-- **Never** translate screenshot pixels into a click when element_index is available.
-- **Prefer AX over pixels.** Exhaust AX paths before dropping to coordinates.
-- **Never** drive destructive actions without explicit user intent.
-- **Never** launch apps autonomously without user confirmation.
+- Launch only requested apps. Use `cua_launch_app({bundle_id, urls:[url]})` for a new browser window. Avoid `open`, `osascript activate`, `cliclick`, global input events and shortcuts that change focus or tabs (⌘L, ⌘⇧G, ⌘1–9, ⌘], ⌘[).
+- Use menu bars only when the target is already frontmost. Use `cua_click` with `action:"pick"` and read AX again for menu items.
+- On minimized windows, prefer a direct AX write or button press. Return and Space can fail silently.
+- Get explicit authorization before destructive actions, quitting an app or changing foreground focus. This also applies to batches and replays.
+- For permission or daemon errors, run `/cua-status`. Check Accessibility and Screen Recording in System Settings → Privacy & Security.

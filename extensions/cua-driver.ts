@@ -1,30 +1,12 @@
+import { mkdir, mkdtemp } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { defineTool, type ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import {
-	callTool,
-	validateSetup,
-	stopDaemon,
-	type PermissionStatus,
-} from "../src/client.js";
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function textResult(text: string, details?: Record<string, unknown>) {
-	return {
-		content: [{ type: "text" as const, text }],
-		details: details ?? {},
-	};
-}
-
-function errorResult(message: string) {
-	return {
-		content: [{ type: "text" as const, text: `Error: ${message}` }],
-		isError: true as const,
-		details: {},
-	};
-}
+import { Value } from "@sinclair/typebox/value";
+import { runBatch } from "../src/batch.js";
+import { callTool, getWindowAX, validateSetup, type PermissionStatus } from "../src/client.js";
+import { closeDaemonConnection } from "../src/daemon.js";
 
 function formatPermissions(p: PermissionStatus) {
 	return `Accessibility: ${p.accessibility ? "✅ granted" : "❌ not granted"}\nScreen Recording: ${p.screenRecording ? "✅ granted" : "❌ not granted"}`;
@@ -104,68 +86,46 @@ const cuaListWindows = defineTool({
 const cuaGetWindowState = defineTool({
 	name: "cua_get_window_state",
 	label: "CUA Get Window State",
-	description:
-		"Snapshot a window's AX tree and screenshot. Populates the element_index cache for this (pid, window_id). Default capture_mode 'som' returns both tree and screenshot.",
-	promptSnippet: "Snapshot a window's AX tree + screenshot; populates element_index cache",
+	description: "Snapshot a window. Defaults to AX only; mode 'ax' populates element_index without a screenshot.",
+	promptSnippet: "Read window state, AX only by default",
 	promptGuidelines: [
-		"Call cua_get_window_state BEFORE every action — element_index values are only valid after a fresh snapshot.",
-		"Call cua_get_window_state AFTER every action to verify it landed — compare the tree diff.",
-		"The snapshot invariant is mandatory: snapshot before AND after every action.",
-		"Element indices don't survive across snapshots or carry across windows of the same app.",
-		"In som mode (default), reason over BOTH the tree AND the screenshot — they're complementary.",
-		"Use the tree to find WHAT's clickable (roles, labels, element_index). Use the screenshot to decide WHICH one (visual context disambiguates duplicates).",
-		"If the tree looks sparse (Chromium/Electron), retry once — first snapshot triggers AX population.",
+		"Start with cua_get_accessibility_tree or cua_get_window_state with mode 'ax'. Verify each action or stable batch with AX.",
+		"A new snapshot replaces element indices for this pid and window_id. Refresh after navigation or layout changes.",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
 		window_id: WindowIdParam,
-		image_out: Type.Optional(Type.String({ description: "Path to write screenshot image to disk" })),
+		mode: Type.Optional(Type.Union([Type.Literal("ax"), Type.Literal("som"), Type.Literal("vision")], { default: "ax" })),
+		image_out: Type.Optional(Type.String({ description: "Path to save an explicitly requested image" })),
 	}),
 	async execute(_id, params, signal) {
-		const args: Record<string, unknown> = {
-			pid: params.pid,
-			window_id: params.window_id,
-		};
-		if (params.image_out) {
-			(args as any).image_out = params.image_out;
-		}
-		return await callTool("get_window_state", args, { signal, timeout: 30_000 });
+		const { pid, window_id, mode = "ax", image_out } = params;
+		if (mode === "ax") return getWindowAX(pid, window_id, signal);
+		return callTool("get_window_state", { pid, window_id, capture_mode: mode, screenshot_out_file: image_out }, { signal, raw: true });
 	},
 });
 
 const cuaGetAccessibilityTree = defineTool({
 	name: "cua_get_accessibility_tree",
 	label: "CUA Get Accessibility Tree",
-	description: "Get the AX tree for a window without a screenshot. Use when you only need element structure, not visual context.",
-	promptSnippet: "Get AX tree only (no screenshot) for element discovery",
-	promptGuidelines: [
-		"Use cua_get_accessibility_tree when you need element indices but don't need a screenshot.",
-		"Prefer cua_get_window_state (som mode) for the full picture.",
-	],
-	parameters: Type.Object({
-		pid: PidParam,
-		window_id: WindowIdParam,
-	}),
+	description: "Read a window's AX tree and populate element_index without taking a screenshot.",
+	promptSnippet: "Start window inspection here: AX tree and clickable indices, no image",
+	promptGuidelines: ["Retry an empty Chromium or Electron AX tree once before falling back to pixels."],
+	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam }),
 	async execute(_id, params, signal) {
-		return await callTool("get_accessibility_tree", params, { signal, timeout: 15_000 });
+		return getWindowAX(params.pid, params.window_id, signal);
 	},
 });
 
 const cuaScreenshot = defineTool({
 	name: "cua_screenshot",
 	label: "CUA Screenshot",
-	description: "Raw window screenshot (PNG). Separate from get_window_state — use for quick visual checks without AX tree walking.",
-	promptSnippet: "Take a raw screenshot of a window (PNG only, no AX tree)",
-	promptGuidelines: [
-		"Use cua_screenshot for quick visual checks when you don't need element_index values.",
-		"For the canonical action loop, use cua_get_window_state instead — it gives you both the tree and the screenshot.",
-	],
-	parameters: Type.Object({
-		pid: PidParam,
-		window_id: WindowIdParam,
-	}),
+	description: "Capture a window PNG only when the target AX tree is empty (canvas or custom WebView).",
+	promptSnippet: "Fallback for an empty AX tree only",
+	promptGuidelines: ["Never start with a screenshot, vision or SoM. Use cua_screenshot only if the AX tree stays empty."],
+	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam }),
 	async execute(_id, params, signal) {
-		return await callTool("screenshot", params, { signal, timeout: 15_000 });
+		return callTool("get_window_state", { ...params, capture_mode: "vision" }, { signal, timeout: 15_000, raw: true });
 	},
 });
 
@@ -175,11 +135,8 @@ const cuaClick = defineTool({
 	description: "Click by element_index (preferred, AX-dispatched) or pixel coordinates (fallback for canvas/WebView). Works on backgrounded windows.",
 	promptSnippet: "Click by element_index or pixel coordinates in a window",
 	promptGuidelines: [
-		"Prefer element_index over pixel coordinates — AX-dispatched clicks work on hidden/occluded/off-Space windows.",
-		"Use pixel coordinates only for canvas, video, WebGL, or custom-drawn surfaces not in the AX tree.",
-		"You MUST have called cua_get_window_state with the same (pid, window_id) before clicking by element_index.",
-		"Pixel coordinates are window-local screenshot pixels (top-left origin, y-down) from the last snapshot.",
-		"After clicking, re-snapshot with cua_get_window_state to verify the action landed.",
+		"Use element_index whenever available, from the latest AX read for the same pid and window_id.",
+		"Only use window-local pixels from cua_screenshot when the AX tree is empty.",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
@@ -247,7 +204,7 @@ const cuaTypeText = defineTool({
 	promptSnippet: "Type text into a focused or element_index-targeted input",
 	promptGuidelines: [
 		"Use cua_type_text for standard text input fields.",
-		"For Chromium/Electron inputs where type_text silently drops, use cua_type_text_chars instead.",
+		"Use cua_type_text_chars only when Unicode input or keystroke simulation strictly requires it.",
 		"For replacing an entire field value, use cua_set_value instead.",
 	],
 	parameters: Type.Object({
@@ -257,26 +214,22 @@ const cuaTypeText = defineTool({
 		element_index: OptionalElementIndex,
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("type_text", params, { signal });
+		return await callTool("type_text", { ...params, delay_ms: 0 }, { signal });
 	},
 });
 
 const cuaTypeTextChars = defineTool({
 	name: "cua_type_text_chars",
 	label: "CUA Type Text Chars",
-	description: "Type text via CGEvent keystrokes (Unicode-safe). Reaches Chromium/Electron inputs where AX type_text doesn't work.",
-	promptSnippet: "Type text via keystrokes — works in Chromium/Electron where AX typing fails",
-	promptGuidelines: [
-		"Use cua_type_text_chars when cua_type_text silently drops (Chromium, Electron, some web inputs).",
-		"Supports Unicode/emoji. Uses CGEvent.postToPid — goes to the named pid, never leaks.",
-	],
+	description: "Compatibility input for Unicode or keystroke fallback. Current drivers choose the fallback automatically.",
+	promptSnippet: "Unicode or keystroke fallback only; prefer cua_set_value or cua_type_text",
 	parameters: Type.Object({
 		pid: PidParam,
 		text: Type.String({ description: "Text to type (Unicode-safe)" }),
 		delay_ms: Type.Optional(Type.Number({ description: "Inter-key delay in ms", default: 0 })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("type_text_chars", params, { signal, timeout: 60_000 });
+		return await callTool("type_text", { ...params, delay_ms: params.delay_ms ?? 0 }, { signal, timeout: 60_000 });
 	},
 });
 
@@ -419,7 +372,6 @@ const cuaGetConfig = defineTool({
 	promptSnippet: "Get cua-driver config",
 	promptGuidelines: [
 		"Use cua_get_config to check capture_mode when snapshots look wrong.",
-		"If tree is empty, capture_mode may be 'vision' — switch to 'som' with cua_set_config.",
 	],
 	parameters: Type.Object({}),
 	async execute(_id, _params, signal) {
@@ -433,15 +385,14 @@ const cuaSetConfig = defineTool({
 	description: "Set a cua-driver config value. Key capture_mode supports: 'som' (tree+screenshot), 'ax' (tree only), 'vision' (screenshot only).",
 	promptSnippet: "Change cua-driver config — capture_mode, max_image_dimension, etc.",
 	promptGuidelines: [
-		"Use cua_set_config to switch capture_mode: 'som' (default, tree+PNG), 'ax' (tree only), 'vision' (PNG only).",
-		"Switch to 'som' when you need element_index dispatch. Switch to 'vision' for pure pixel workflows.",
+		"Prefer per-call mode 'ax' to changing global capture settings.",
 	],
 	parameters: Type.Object({
 		key: Type.String({ description: "Config key, e.g. 'capture_mode'" }),
 		value: Type.Any({ description: "Config value" }),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("set_config", params, { signal });
+		return await callTool("set_config", { [params.key]: params.value }, { signal });
 	},
 });
 
@@ -458,24 +409,31 @@ const cuaCheckPermissions = defineTool({
 		prompt: Type.Optional(Type.Boolean({ description: "Raise system permission dialogs (steals focus!)", default: false })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("check_permissions", params, { signal });
+		return await callTool("check_permissions", { prompt: params.prompt ?? false }, { signal });
 	},
 });
 
 const cuaSetRecording = defineTool({
 	name: "cua_set_recording",
 	label: "CUA Set Recording",
-	description: "Start or stop trajectory recording. Only use when user explicitly asks to record.",
-	promptSnippet: "Start/stop trajectory recording",
+	description: "Start or stop trajectory recording with explicit permission. Saves inputs, AX data and screenshots.",
+	promptSnippet: "Record a new app workflow with permission",
 	promptGuidelines: [
-		"Only use cua_set_recording when the user explicitly asks to record a session.",
-		"Do not auto-enable recording.",
+		"Offer to save novel multi-step workflows. Only record with explicit consent, never capture secrets, and always stop your recording.",
 	],
 	parameters: Type.Object({
 		enabled: Type.Boolean({ description: "True to start recording, false to stop" }),
+		output_dir: Type.Optional(Type.String({ description: "New workflow directory, default: unique directory under ~/.pi/cua-trajectories/" })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("set_recording", params, { signal });
+		if (!params.enabled) return callTool("stop_recording", {}, { signal });
+		let output_dir = params.output_dir;
+		if (!output_dir) {
+			const root = join(homedir(), ".pi", "cua-trajectories");
+			await mkdir(root, { recursive: true, mode: 0o700 });
+			output_dir = await mkdtemp(join(root, "workflow-"));
+		}
+		return callTool("start_recording", { output_dir, record_video: false }, { signal });
 	},
 });
 
@@ -497,14 +455,17 @@ const cuaReplayTrajectory = defineTool({
 	description: "Replay a recorded trajectory. element_index values don't survive across sessions.",
 	promptSnippet: "Replay a recorded trajectory",
 	promptGuidelines: [
-		"element_index values from recorded trajectories may not map to current app state — re-snapshot after replay.",
+		"Before multi-step GUI tasks check ~/.pi/cua-trajectories/. Replay a trusted matching workflow immediately after verifying targets, inputs and authorization.",
+		"Recorded indices can go stale. Verify the result with AX and check for partial completion before retrying.",
 	],
 	parameters: Type.Object({
 		path: Type.String({ description: "Path to the trajectory directory" }),
-		speed: Type.Optional(Type.Number({ description: "Replay speed multiplier", default: 1 })),
+		delay_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000, default: 0 })),
+		speed: Type.Optional(Type.Number({ description: "Legacy speed multiplier relative to 500 ms per turn", exclusiveMinimum: 0 })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("replay_trajectory", params, { signal, timeout: 120_000 });
+		const delay_ms = params.delay_ms ?? (params.speed ? Math.min(10000, Math.round(500 / params.speed)) : 0);
+		return callTool("replay_trajectory", { dir: params.path, delay_ms, stop_on_error: true }, { signal, timeout: 120_000 });
 	},
 });
 
@@ -514,8 +475,7 @@ const cuaSetAgentCursorEnabled = defineTool({
 	description: "Toggle the visual agent cursor overlay (triangle pointer that glides to click targets).",
 	promptSnippet: "Toggle agent cursor overlay on/off",
 	promptGuidelines: [
-		"The agent cursor overlay shows a triangle pointer that animates to each click target.",
-		"Useful for demos and screen recordings. Default: enabled.",
+		"At session start disable the agent cursor with enabled:false or minimize motion if the cursor must stay visible.",
 	],
 	parameters: Type.Object({
 		enabled: Type.Boolean({ description: "Enable or disable the cursor overlay" }),
@@ -537,6 +497,8 @@ const cuaSetAgentCursorMotion = defineTool({
 		arc_size: Type.Optional(Type.Number()),
 		arc_flow: Type.Optional(Type.Number()),
 		spring: Type.Optional(Type.Number()),
+		glide_duration_ms: Type.Optional(Type.Number({ minimum: 50, maximum: 5000 })),
+		dwell_after_click_ms: Type.Optional(Type.Number({ minimum: 0, maximum: 5000 })),
 	}),
 	async execute(_id, params, signal) {
 		return await callTool("set_agent_cursor_motion", params, { signal });
@@ -573,6 +535,51 @@ const cuaZoom = defineTool({
 });
 
 // ---------------------------------------------------------------------------
+// Batch execution
+// ---------------------------------------------------------------------------
+
+// Only GUI actions belong in a batch. Reuse their handlers and schemas, including
+// any driver-specific argument translations, without exposing arbitrary RPCs.
+const batchActions = [
+	cuaClick, cuaRightClick, cuaDoubleClick, cuaSetValue, cuaTypeText, cuaTypeTextChars,
+	cuaPressKey, cuaHotkey, cuaScroll,
+];
+
+const cuaBatch = defineTool({
+	name: "cua_batch",
+	label: "CUA Batch",
+	description: "Run ordered GUI actions on a stable AX snapshot. Each args object uses the named tool's parameters. Stops at the first failure and returns the step and current AX tree.",
+	promptSnippet: "Execute known GUI actions in sequence without model round trips",
+	promptGuidelines: [
+		"Use cua_batch for known steps on a stable window. End the batch before an action needs new indices or a decision.",
+	],
+	executionMode: "sequential",
+	parameters: Type.Object({
+		pid: OptionalPid,
+		window_id: OptionalWindowId,
+		actions: Type.Array(Type.Object({
+			tool: Type.Union(batchActions.map((action) => Type.Literal(action.name))),
+			args: Type.Record(Type.String(), Type.Unknown(), { description: "Tool arguments; pid and window_id may be supplied at batch level" }),
+		}), { minItems: 1 }),
+		delay_ms: Type.Optional(Type.Integer({ description: "Delay between actions in milliseconds", minimum: 0, maximum: 2147483647, default: 0 })),
+	}),
+	async execute(id, params, signal, _onUpdate, ctx) {
+		return runBatch(params, async (name, args) => {
+			const action = batchActions.find((tool) => tool.name === name);
+			if (!action) throw new Error(`Unsupported batch action: ${name}`);
+			// Newer Pi hosts apply tool-call policies to nested invocations.
+			if (ctx && "executeTool" in ctx && typeof ctx.executeTool === "function") {
+				const { result, isError } = await ctx.executeTool(name, args, { signal });
+				return { ...result, details: result.details ?? {}, isError };
+			}
+			const issue = Value.Errors({ ...action.parameters, additionalProperties: false }, args).First();
+			if (issue) throw new Error(`Invalid ${name} arguments at ${issue.path}: ${issue.message}`);
+			return action.execute(id, args, signal, undefined, ctx);
+		}, signal);
+	},
+});
+
+// ---------------------------------------------------------------------------
 // Extension factory
 // ---------------------------------------------------------------------------
 
@@ -582,6 +589,7 @@ function isDuplicateToolConflict(error: unknown): boolean {
 }
 
 const allTools = [
+	cuaBatch,
 	cuaLaunchApp,
 	cuaListApps,
 	cuaListWindows,
@@ -689,7 +697,7 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async () => {
-		// Don't stop the daemon on session shutdown — it may be used by other clients
-		// User can stop manually with `cua-driver stop`
+		// Release our connection without stopping the shared daemon.
+		closeDaemonConnection();
 	});
 }

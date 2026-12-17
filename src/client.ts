@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
+import { callDaemon, closeDaemonConnection } from "./daemon.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -58,24 +59,27 @@ export async function resolveCliPath(): Promise<string> {
 // Core exec
 // ---------------------------------------------------------------------------
 
-/**
- * Call a cua-driver tool via the CLI.
- *
- * cua-driver call <tool-name> '<json-args>' [--compact]
- *
- * Returns the parsed structuredContent (or full result in raw mode).
- */
+let daemonStatus: Promise<DaemonStatus> | undefined;
+let retryDiscoveryAt = 0;
+
+/** Use the daemon directly when available. Never retry an action after dispatch. */
 export async function callTool(
 	toolName: string,
 	args: Record<string, unknown> | undefined,
 	options?: { signal?: AbortSignal; timeout?: number; raw?: boolean },
 ): Promise<CuaResult> {
-	const cli = await resolveCliPath();
-	const cliArgs = ["call", toolName];
-
-	if (args && Object.keys(args).length > 0) {
-		cliArgs.push(JSON.stringify(args));
+	options?.signal?.throwIfAborted();
+	const status = await (daemonStatus ?? getDaemonStatus());
+	if (status.running && status.socketPath) {
+		const result = await callDaemon(status.socketPath, toolName, args, options);
+		if (result !== undefined) return normalizeResult(result, options?.raw);
 	}
+	// Rediscover a daemon that started later without probing on every CLI call.
+	if (Date.now() >= retryDiscoveryAt) daemonStatus = undefined;
+
+	const cli = await resolveCliPath();
+	// Without an explicit object, some CLI versions wait for JSON on stdin.
+	const cliArgs = ["call", toolName, JSON.stringify(args ?? {})];
 
 	if (options?.raw) {
 		cliArgs.push("--raw");
@@ -95,44 +99,35 @@ export async function callTool(
 		console.error(`cua-driver ${toolName} stderr: ${stderr}`);
 	}
 
-	const parsed = JSON.parse(stdout.trim());
+	return normalizeResult(JSON.parse(stdout.trim()), options?.raw);
+}
 
-	// --raw mode: return the full MCP CallTool.Result
-	if (options?.raw) {
+// The socket returns MCP CallTool.Result. The CLI usually unwraps structuredContent.
+function normalizeResult(parsed: unknown, raw = false): CuaResult {
+	if (typeof parsed !== "object" || parsed === null) {
+		return { content: [{ type: "text", text: String(parsed) }], details: {}, isError: false };
+	}
+	const result = parsed as Partial<CuaResult>;
+	if (Array.isArray(result.content) && (raw || result.isError || !result.structuredContent)) {
 		return {
-			content: parsed.content ?? [],
-			structuredContent: parsed.structuredContent,
-			details: parsed.structuredContent ?? {},
-			isError: parsed.isError ?? false,
+			content: result.content,
+			structuredContent: result.structuredContent,
+			details: result.structuredContent ?? {},
+			isError: result.isError ?? false,
 		};
 	}
-
-	// Default: cua-driver call unwraps structuredContent
-	// The CLI returns the structuredContent directly when not --raw
-	if (typeof parsed === "object" && parsed !== null) {
-		// Check if it looks like a CallTool.Result wrapper
-		if (parsed.content && Array.isArray(parsed.content)) {
-			return {
-				content: parsed.content,
-				structuredContent: parsed.structuredContent,
-				details: parsed.structuredContent ?? {},
-				isError: parsed.isError ?? false,
-			};
-		}
-		// Otherwise it's the unwrapped structured content
-		return {
-			content: [{ type: "text" as const, text: JSON.stringify(parsed, null, 2) }],
-			structuredContent: parsed,
-			details: parsed,
-			isError: false,
-		};
-	}
-
+	const details = result.structuredContent ?? (parsed as Record<string, unknown>);
 	return {
-		content: [{ type: "text" as const, text: String(parsed) }],
-		details: {},
-		isError: false,
+		content: [{ type: "text", text: JSON.stringify(details) }],
+		structuredContent: details,
+		details,
+		isError: result.isError ?? false,
 	};
+}
+
+/** The native get_accessibility_tree is desktop discovery, not a window's index cache. */
+export function getWindowAX(pid: number, window_id: number, signal?: AbortSignal): Promise<CuaResult> {
+	return callTool("get_window_state", { pid, window_id, capture_mode: "ax" }, { signal, timeout: 15_000, raw: true });
 }
 
 /**
@@ -173,7 +168,13 @@ export async function runCommand(
 /**
  * Check if the cua-driver daemon is running.
  */
-export async function getDaemonStatus(): Promise<DaemonStatus> {
+export function getDaemonStatus(): Promise<DaemonStatus> {
+	retryDiscoveryAt = Date.now() + 5_000;
+	daemonStatus = readDaemonStatus();
+	return daemonStatus;
+}
+
+async function readDaemonStatus(): Promise<DaemonStatus> {
 	const { stdout, exitCode } = await runCommand("status");
 	if (exitCode !== 0) {
 		return { running: false };
@@ -185,7 +186,9 @@ export async function getDaemonStatus(): Promise<DaemonStatus> {
 			socketPath: parsed.socket_path ?? parsed.socketPath,
 		};
 	} catch {
-		return { running: exitCode === 0 };
+		// cua-driver 0.5.x prints a human-readable status even with --json.
+		const socketPath = /^\s*socket:\s*(\/[^\r\n]+)/m.exec(stdout)?.[1].trim();
+		return { running: !/not running/i.test(stdout), socketPath };
 	}
 }
 
@@ -232,6 +235,8 @@ export async function ensureDaemonRunning(ctx: ExtensionContext): Promise<boolea
  * Stop the cua-driver daemon.
  */
 export async function stopDaemon(): Promise<void> {
+	closeDaemonConnection();
+	daemonStatus = undefined;
 	await runCommand("stop");
 }
 
@@ -248,15 +253,11 @@ export interface PermissionStatus {
  * Check if Accessibility and Screen Recording permissions are granted.
  */
 export async function checkPermissions(): Promise<PermissionStatus> {
-	const { stdout, exitCode } = await runCommand("check_permissions");
-	if (exitCode !== 0) {
-		return { accessibility: false, screenRecording: false };
-	}
 	try {
-		const parsed = JSON.parse(stdout.trim());
+		const { details } = await callTool("check_permissions", { prompt: false });
 		return {
-			accessibility: parsed.accessibility ?? false,
-			screenRecording: parsed.screen_recording ?? parsed.screenRecording ?? false,
+			accessibility: details.accessibility === true,
+			screenRecording: (details.screen_recording ?? details.screenRecording) === true,
 		};
 	} catch {
 		return { accessibility: false, screenRecording: false };
