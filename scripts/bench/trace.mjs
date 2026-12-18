@@ -3,6 +3,7 @@ import { Socket } from 'node:net';
 import { finderDisclosure } from './finder-rows.mjs';
 
 export const scope = new AsyncLocalStorage();
+export const liveInferenceScope = new AsyncLocalStorage();
 const now = () => performance.now();
 const readNames = new Set(['get_window_state','get_accessibility_tree','list_windows']);
 const actionNames = new Set(['click','set_value']);
@@ -167,7 +168,10 @@ export function instrument(socketPath) {
   };
   globalThis.fetch = async (url,init) => {
     const trial=scope.getStore();
-    if (!trial || url!==zenURL) throw new Error('Benchmark network blocked: only stubbed Zen endpoint permitted');
+    if (!trial || url!==zenURL) {
+      if (trial?.livePi && liveInferenceScope.getStore()===trial) return oldFetch(url,init);
+      throw new Error('Benchmark network blocked outside the pinned Pi stream and stubbed Zen endpoint');
+    }
     const req=JSON.parse(init.body), choices=req.questions.pick.criteria;
     if (req.model!==zenModel || init.method!=='POST' || init.headers.Authorization!=='Bearer pi-cua-benchmark-stub' || init.redirect!=='error') throw new Error('Zen contract changed');
     const key=Object.keys(choices).find(k=>k!=='none') ?? 'none';
@@ -181,7 +185,9 @@ export function summarize(trial, e2e_ms) {
   const fused=trial.rpcs.filter(r=>r.name==='run_steps'&&r.args.observe);
   const settle_polls=ax.filter(r=>r.settle_poll).length;
   const ax_ms=ax.filter(r=>!r.settle_poll).reduce((s,r)=>s+(r.wall_ms??0),0);
-  const decision_ms=trial.decisions.reduce((s,d)=>s+d.wall_ms,0);
+  const zen_decision_ms=trial.decisions.reduce((s,d)=>s+d.wall_ms,0);
+  const pi_model_ms=(trial.piTurns??[]).reduce((s,d)=>s+d.wall_ms,0);
+  const decision_ms=zen_decision_ms+pi_model_ms;
   // Each complete settle interval includes backoff, re-poll RPCs, and their parse.
   const app_settle_ms=(trial.settles??[]).reduce((s,r)=>s+r.wall_ms,0);
   const transport_parse_ms=e2e_ms-ax_ms-decision_ms-app_settle_ms;
@@ -189,5 +195,6 @@ export function summarize(trial, e2e_ms) {
   return {e2e_ms, ax_ms, transport_parse_ms, app_settle_ms, decision_ms, driver_overhead_ms:e2e_ms-decision_ms,
     fused_rpc_ms:fused.reduce((s,r)=>s+(r.wall_ms??0),0), ax_walks:ax.filter(r=>r.name!=='list_windows').length+fused.length, daemon_rpcs:trial.rpcs.length, settle_polls,
     model_calls:trial.decisions.length, bytes_rx:trial.rpcs.reduce((s,r)=>s+r.bytes_rx,0), wrong_target_actions:trial.wrong_target_actions,
+    ...(trial.livePi?{pi_model_ms,pi_model_calls:trial.piTurns.length,zen_decision_ms,zen_model_calls:trial.decisions.length,pi_turns:trial.piTurns}:{}),
     rpcs:trial.rpcs, decisions:trial.decisions, settles:trial.settles??[], policy:trial.policy};
 }

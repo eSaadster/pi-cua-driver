@@ -10,20 +10,24 @@ import { registerHooks } from 'node:module';
 import { Type } from '@sinclair/typebox';
 import { createWarmChrome, prepare } from './fixtures.mjs';
 import { openDaemonProbe } from './daemon-probe.mjs';
+import { measureLivePi, safeModelError } from './live-e2e.mjs';
 import { finderDisclosure, uniqueFinderFolder } from './finder-rows.mjs';
 import { instrument, policy, scope, summarize, timeDecision, timeSettle } from './trace.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 const repo=resolve(here,'../..');
 const manifest=JSON.parse(readFileSync(join(here,'manifest.json')));
-const opt=parseArgs({options:{smoke:{type:'boolean'},pairs:{type:'string'},cold:{type:'string'},out:{type:'string'},candidate:{type:'string'},fixture:{type:'string',multiple:true},preflight:{type:'boolean'},'skip-controls':{type:'boolean'}}}).values;
+const opt=parseArgs({options:{smoke:{type:'boolean'},pairs:{type:'string'},cold:{type:'string'},out:{type:'string'},candidate:{type:'string'},fixture:{type:'string',multiple:true},preflight:{type:'boolean'},'skip-controls':{type:'boolean'},'live-pi':{type:'boolean'}}}).values;
 assert(opt.smoke || opt.candidate || opt.preflight,'Pass --smoke for duplicate A/A or --candidate <Git ref> for A/B');
 assert(!opt['skip-controls'] || (opt.smoke && opt.fixture?.length===1 && opt.fixture[0]==='finder' && !opt.preflight),'--skip-controls is only for a Finder-only smoke with separate Chrome controls');
 const positive=(x,d)=>{const n=x===undefined?d:Number(x); assert(Number.isInteger(n)&&n>=0&&n<=1000);return n;};
-const pairs=positive(opt.pairs,opt.smoke?2:manifest.warmPairs);
-const cold=positive(opt.cold,opt.smoke?1:manifest.coldPairs);
-const kinds=opt.fixture??Object.keys(manifest.fixtures);
+const live=!!opt['live-pi'];
+const pairs=positive(opt.pairs,live?3:opt.smoke?2:manifest.warmPairs);
+const cold=positive(opt.cold,live?0:opt.smoke?1:manifest.coldPairs);
+const kinds=opt.fixture??(live?['form','delayed']:Object.keys(manifest.fixtures));
 assert(kinds.every(k=>Object.hasOwn(manifest.fixtures,k)));
+assert(!live||(opt.candidate&&!opt.smoke&&!opt.preflight&&pairs===3&&cold===0&&kinds.length===new Set(kinds).size&&kinds.every(k=>k==='form'||k==='delayed')),
+  'Live Pi check requires a committed candidate and three warm pairs, on form and/or delayed only');
 const run=(cmd,args,options={})=>execFileSync(cmd,args,{cwd:repo,encoding:'utf8',...options}).trim();
 const env={os:process.platform,version:run('sw_vers',['-productVersion']),arch:process.arch,node:process.versions.node,driver:run('cua-driver',['--version'])};
 assert.deepEqual(env,{os:'darwin',version:manifest.host.version,arch:manifest.host.arch,node:manifest.host.node,driver:`cua-driver ${manifest.driverVersion}`},'Host differs from frozen manifest');
@@ -82,13 +86,15 @@ function scriptMessage(model, call) {
 async function runTrial(arm, kind, stratum, pair, opts={}) {
   const {deny=false, preflight=false, pool}=opts;
   let fixture, session, unsubscribe, trial, row, cursorBefore, cursorAtTiming;
+  const livePi=live&&!deny&&!preflight;
+  let liveTimedOut=false, rootCalls=0, rootViolations=0;
   const build=arm==='B_final'?candidate:baseline;
   try {
     fixture=await prepare(kind,manifest,pool);
     const finder=kind==='finder';
     const rootTool=finder?'bench_finder_traverse':'cua_execute_goal';
     const goalArgs=finder?fixture.target:{...fixture.target,goal:fixture.goal,allow:fixture.allow,done:fixture.done};
-    trial={fixture, deny, compat:arm==='A'||arm==='B_smoke', auth:[], policy:[], decisions:[], rpcs:[], wrong_target_actions:0, goalId:'bench-goal'};
+    trial={fixture, deny, livePi, compat:arm==='A'||arm==='B_smoke', auth:[], policy:[], decisions:[], rpcs:[], wrong_target_actions:0, goalId:'bench-goal'};
     build.daemon.closeDaemonConnection();
     cursorBefore=await cursor.setCursor(true);
     if (stratum==='warm') {
@@ -125,20 +131,28 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
           }});
         p.on('tool_call',(event,ctx)=>{
           if (event.toolName===rootTool) {
-            if (event.parentToolCallId || !isDeepStrictEqual(event.input,goalArgs)) return {block:true,reason:'fixture goal mismatch'};
+            if (event.parentToolCallId || !isDeepStrictEqual(event.input,goalArgs) || (livePi&&rootCalls!==0)) {
+              rootViolations++;
+              return {block:true,reason:'fixture goal mismatch or repeated live goal'};
+            }
+            rootCalls++;
             trial.goalId=event.toolCallId;
           } else if (finder&&event.toolName==='cua_get_accessibility_tree') {
             if (event.parentToolCallId!==trial.goalId||!isDeepStrictEqual(event.input,fixture.target)) return {block:true,reason:'Finder read outside fixture'};
           } else if (['cua_click','cua_set_value'].includes(event.toolName)) return policy(event,ctx,trial);
-          else return {block:true,reason:'outside benchmark policy'};
+          else {
+            if(livePi) rootViolations++;
+            return {block:true,reason:'outside benchmark policy'};
+          }
         });
       }]});
     await loader.reload();
     ({session}=await pi.createAgentSession({cwd:work,agentDir:work,modelRuntime,model,resourceLoader:loader,settingsManager:settings,
       sessionManager:pi.SessionManager.inMemory(),tools:[rootTool,'cua_click','cua_set_value','cua_get_accessibility_tree']}));
-    // Installed SDK drives the actual agent pipeline; only assistant inference is replaced.
+    if(livePi) measureLivePi(session,trial,manifest.pi);
+    // Scripted diagnostics and controls still use the real SDK tool pipeline.
     let n=0;
-    session.agent.streamFunction=async (m)=>{
+    if(!livePi) session.agent.streamFunction=async (m)=>{
       if (++n>2) throw new Error('Unexpected scripted assistant turn');
       const stream=ai.createAssistantMessageEventStream();
       const call=n===1?{type:'toolCall',id:trial.goalId,name:rootTool,arguments:goalArgs}:undefined;
@@ -154,35 +168,52 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
     });
     cursorAtTiming=await cursor.cursorState();
     if(arm!=='B_final'||stratum==='cold') assert.equal(cursorAtTiming,true,'Implicit cursor must be enabled before timing');
+    const prompt=`${finder?fixture.goal:manifest.livePiE2E.prompt}\n${JSON.stringify(goalArgs)}`;
+    const timer=livePi?setTimeout(()=>{liveTimedOut=true;void session.abort().catch(()=>{});},120_000):undefined;
     trial.started=performance.now();
-    await scope.run(trial,()=>session.agent.prompt(`${finder?fixture.goal:manifest.livePiE2E.prompt}\n${JSON.stringify(goalArgs)}`));
+    try {
+      await scope.run(trial,()=>livePi?session.prompt(prompt,{expandPromptTemplates:false}):session.agent.prompt(prompt));
+    } finally {clearTimeout(timer);}
     const metrics=summarize(trial,performance.now()-trial.started);
     const grade=await fixture.grade();
     const negative_ok=deny ? trial.policy.some(p=>p.reason==='benchmark deny-first policy'&&p.als) && !trial.rpcs.some(r=>['click','set_value','run_steps'].includes(r.name)) && !grade.pass && !grade.server_events.length : undefined;
     const stock_rejected=preflight ? trial.rpcs.some(r=>r.refusal?.code==='invalid_arguments' && /element_index/.test(r.refusal.message)) : undefined;
     const decisionsExpected=finder?0:(deny||preflight?1:fixture.allow.length);
     const instrumentation_ok=metrics.model_calls===decisionsExpected && (decisionsExpected===0||metrics.decision_ms>0);
-    const pass=instrumentation_ok&&(deny?negative_ok:preflight?stock_rejected:grade.pass&&goalResult?.details?.status==='done'&&metrics.wrong_target_actions===0);
-    row={arm,build:build.sha,kind,stratum,pair,deny,preflight,...metrics,instrumentation_ok,goal:{status:goalResult?.details?.status,error:goalResult?.details?.error,completed:goalResult?.details?.completed},
-      grade, pass:!!pass, fail:!pass, timeout:/time limit|timed out/i.test(goalResult?.details?.error??''),
+    const liveError=livePi?(trial.piTurns.find(t=>t.error)?.error??(rootCalls!==1||rootViolations?'Pinned model did not issue exactly one authorized goal':
+      trial.piTurns.length!==2||trial.piTurns.at(-1)?.stop_reason!=='stop'?'Pinned model did not finish with a final response':undefined)):undefined;
+    const pass=!liveTimedOut&&!liveError&&instrumentation_ok&&(deny?negative_ok:preflight?stock_rejected:grade.pass&&goalResult?.details?.status==='done'&&metrics.wrong_target_actions===0);
+    row={arm,build:build.sha,kind,stratum,pair,deny,preflight,live_pi:livePi,...metrics,instrumentation_ok,goal:{status:goalResult?.details?.status,error:goalResult?.details?.error,completed:goalResult?.details?.completed},
+      grade, pass:!!pass, fail:!pass, timeout:liveTimedOut||/time limit|timed out/i.test(goalResult?.details?.error??liveError??''),
+      ...(livePi?{pi_error:liveError,root_calls:rootCalls,root_violations:rootViolations,thinking_level:session.thinkingLevel}:{}),
       stock_rejected,negative_ok,launch_reset_ms:fixture.launch_reset_ms,fixture_injected_delay_ms:fixture.fixture_injected_delay_ms,target:fixture.readiness};
-  } catch (e) { row={arm,kind,stratum,pair,deny,preflight,pass:false,fail:true,timeout:/timeout|timed out/i.test(e.message),error:e.stack}; }
+  } catch (e) { row={arm,kind,stratum,pair,deny,preflight,live_pi:livePi,pass:false,fail:true,timeout:liveTimedOut||/timeout|timed out/i.test(e.message),error:livePi?safeModelError(e):e.stack}; }
   finally {
     unsubscribe?.(); session?.dispose(); build.daemon.closeDaemonConnection();
     try {const note=await fixture?.cleanup();if(note)row.cleanup_note=note;} catch (e) {row.cleanup_note=e.message;row.pass=false;row.fail=true;}
   }
   row.cursor={before_setup:cursorBefore,at_timing:cursorAtTiming};
   await appendFile(rowsFile,JSON.stringify(row)+'\n');
-  console.log(`${kind} ${stratum} ${pair} ${arm}${deny?' deny':''}: ${row.pass?'PASS':'FAIL'} ${row.driver_overhead_ms?.toFixed(1)??''} ${row.goal?.error??row.error?.split('\n')[0]??''}`);
+  console.log(`${kind} ${stratum} ${pair} ${arm}${deny?' deny':''}: ${row.pass?'PASS':'FAIL'} ${row.driver_overhead_ms?.toFixed(1)??''} ${row.goal?.error??row.pi_error??row.error?.split('\n')[0]??''}`);
   return row;
 }
 const baseline=await build(manifest.baseline);
 const candidate=opt.candidate?await build(opt.candidate):undefined;
-const settings=pi.SettingsManager.inMemory({defaultTools:['cua_execute_goal','cua_click','cua_set_value']});
-const modelRuntime=await pi.ModelRuntime.create({authPath:join(work,'auth.json'),modelsPath:null,allowModelNetwork:false,refreshOnCreate:false});
+const settings=pi.SettingsManager.inMemory({defaultTools:['cua_execute_goal','cua_click','cua_set_value'],
+  ...(live?{cacheWarming:'off',compaction:{enabled:false},retry:{enabled:false,provider:{maxRetries:0,timeoutMs:60_000}}}:{})});
+const authPath=join(live?pi.getAgentDir():work,'auth.json');
+const modelRuntime=await pi.ModelRuntime.create({authPath,modelsPath:null,allowModelNetwork:false,refreshOnCreate:false});
 const model=modelRuntime.getModel(manifest.pi.provider,manifest.pi.model);
 assert(model,'Pinned Pi model absent from SDK catalog');
-await writeFile(join(out,'manifest.json'),JSON.stringify({...manifest,actual:env,candidate:candidate?.sha??null,pairs,cold,kinds,chromeControlsSkipped:!!opt['skip-controls'],cursorIsolation:'restore and verify enabled before every trial setup; restore original state at end',scriptedPiInference:true},null,2));
+await writeFile(join(out,'manifest.json'),JSON.stringify({...manifest,actual:env,candidate:candidate?.sha??null,pairs,cold,kinds,chromeControlsSkipped:!!opt['skip-controls'],cursorIsolation:'restore and verify enabled before every trial setup; restore original state at end',scriptedPiInference:!live,liveControlsScripted:live,liveTrialTimeoutMs:live?120000:undefined},null,2));
+if(live) {
+  let error;
+  try {
+    if((await modelRuntime.checkAuth(manifest.pi.provider,{signal:AbortSignal.timeout(15_000)}))===undefined) error=`Host SDK checkAuth returned no usable credential for ${manifest.pi.provider}`;
+  } catch(e) {error=safeModelError(e);}
+  await writeFile(join(out,'auth-preflight.json'),JSON.stringify({ok:!error,provider:manifest.pi.provider,model:manifest.pi.model,error},null,2));
+  if(error) throw new Error(error);
+}
 process.env.CUA_OPENCODE_API_KEY='pi-cua-benchmark-stub';
 const cursor=await openDaemonProbe(socket);
 const initialCursor=await cursor.cursorState();

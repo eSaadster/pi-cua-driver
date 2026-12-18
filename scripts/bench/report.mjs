@@ -33,11 +33,16 @@ const report=Object.fromEntries(Object.entries(groups).map(([name,rows])=>{
   const pairs=[...pairGroups.values()].map(rs=>[rs.find(r=>r.arm==='A'),rs.find(r=>r.arm.startsWith('B_'))]);
   const allowRatio=pairs.length>=40 && pairs.every(p=>p[0]?.pass && p[1]?.pass && p[1].arm==='B_final');
   const metrics=['driver_overhead_ms','e2e_ms','launch_reset_ms','ax_ms','transport_parse_ms','app_settle_ms','decision_ms','ax_walks','daemon_rpcs','settle_polls','model_calls','bytes_rx','fused_rpc_ms'];
+  const live=rows.every(r=>r.live_pi);
+  if(live) metrics.push('pi_model_ms','pi_model_calls','zen_decision_ms','zen_model_calls');
+  const liveP95=live&&pairs.length===3&&pairs.every(p=>p[0]?.pass&&p[1]?.pass)
+    ? {A:quantile(pairs.map(p=>p[0].e2e_ms),.95),B:quantile(pairs.map(p=>p[1].e2e_ms),.95)}:null;
   return [name,{requested_pairs:pairs.length,verified_pairs:pairs.filter(p=>p.every(r=>r?.pass)).length,
     arms:Object.fromEntries([...Map.groupBy(rows,r=>r.arm)].map(([arm,rs])=>[arm,{
       pass:rs.filter(r=>r.pass).length, fail:rs.filter(r=>r.fail).length, timeout:rs.filter(r=>r.timeout).length,
       wrong_target_actions:rs.reduce((a,r)=>a+(r.wrong_target_actions??0),0),
       ...Object.fromEntries(metrics.map(k=>[k,stats(rs,k)]))}])),
-    comparison:allowRatio ? {driver_p95_speedup:ratio(pairs,'driver_overhead_ms'),e2e_p95_speedup:ratio(pairs,'e2e_ms')} : null}];
+    comparison:allowRatio ? {driver_p95_speedup:ratio(pairs,'driver_overhead_ms'),e2e_p95_speedup:ratio(pairs,'e2e_ms')} : null,
+    ...(live?{live_e2e_p95:liveP95&&{...liveP95,no_observed_regression:liveP95.B<=liveP95.A,descriptive_only:true}}:{})}];
 }));
 console.log(JSON.stringify({groups:report,controls:data.filter(r=>r.deny||r.preflight).map(({kind,arm,deny,preflight,pass,goal,policy})=>({kind,arm,deny,preflight,pass,goal,policy}))},null,2));
