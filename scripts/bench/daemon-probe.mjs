@@ -12,11 +12,14 @@ export async function openDaemonProbe(path) {
   const reader=createInterface({input:socket,crlfDelay:Infinity});
   const lines=reader[Symbol.asyncIterator]();
   let busy=false;
-  try {await connected;} catch (e) {reader.close();socket.destroy();throw e;}
+  try {await connected; socket.setTimeout(0);} catch (e) {reader.close();socket.destroy();throw e;}
   async function call(name,args={},allowFailure=false) {
     assert(!busy,'Benchmark control socket calls must be sequential');
     if(socket.destroyed)throw new Error('Benchmark control socket is closed');
     busy=true;
+    // The controller is intentionally idle during fixture and timed work.
+    // Bound only a pending control call, not the time between calls.
+    socket.setTimeout(10_000);
     try {
       const start=performance.now();
       socket.write(JSON.stringify({method:'call',name,args})+'\n');
@@ -27,7 +30,7 @@ export async function openDaemonProbe(path) {
       const ok=reply.ok===true&&!reply.result?.isError&&details.effect!=='refused';
       if(!ok&&!allowFailure)throw new Error(`${name}: ${details.refusal?.message??details.message??details.reason??reply.error??'driver refusal'}`);
       return {ok,details,wall_ms:end-start,bytes_rx:Buffer.byteLength(value)+1,started_ms:start,ended_ms:end};
-    } finally {busy=false;}
+    } finally {socket.setTimeout(0);busy=false;}
   }
   async function cursorState() {
     const {details}=await call('get_agent_cursor_state');
