@@ -30,7 +30,7 @@ If nothing matches, offer to save the new workflow. **Record only with explicit 
 
 ## Act on the AX tree
 
-Start with the launch tree. For another window or a refresh, use `cua_get_accessibility_tree({pid, window_id})` or `cua_get_window_state({pid, window_id, mode:"ax"})`. After acting, re-read with `since:"latest"` to get only what changed. Each read starts with a header line naming its `snapshot`, `rev`, `on_current_space` and `ax_role`. Only the newest tree stays whole in model context; older ones become "Superseded snapshot sXXXX" summaries, and a recovery read after a failed step keeps the previous read visible as labelled evidence. If the tree is truncated, pass `query` with a role, label or identifier. A filtered result with no matches does not mean the window is empty.
+Start with the launch tree. For another window or a refresh, use `cua_get_accessibility_tree({pid, window_id})` or `cua_get_window_state({pid, window_id, mode:"ax"})`. After acting, re-read with `since:"latest"` to get only what changed. Each read starts with a header line naming its `snapshot`, `rev`, `on_current_space` and `ax_role`. Only the newest tree stays whole in model context; older ones become "Superseded snapshot sXXXX" summaries, and a recovery read after a failed step keeps the previous read visible as labelled evidence. If the tree is truncated, pass `query` with a role, label or identifier. A filtered result with no matches does not mean the window is empty. For a large tree where only the next actionable control matters, pass `view:"actionable"` with a short `goal`: controls are listed first, matching labels lead, and static text is omitted unless you set `include_static_text:true` or name it in `query`.
 
 ### Web apps: rows, composers and sends
 

@@ -43,6 +43,29 @@ test("caps rendered depth and size but resolves selectors across the complete sn
 	assert.throws(() => resolveSelector(nodes, { role: "AXButton", title: "Row0" }), /found 2/);
 });
 
+test("actionable view ranks goal-matching controls first and omits static text unless requested", () => {
+	const tree = `- [1] AXWindow "Form"
+  - [2] AXStaticText = "Saved London"
+  - [3] AXButton "Cancel"
+  - [4] AXButton "Save"
+  - [5] AXTextField "City" = "London"
+  - [6] AXLink "Help"`;
+	const nodes = parseAX(tree);
+	const ranked = compactAX(nodes, undefined, { view: "actionable", goal: "Save the form" });
+	assert.match(ranked, /^# matching controls\n\[4\] AXButton "Save"\n# other controls/);
+	assert.doesNotMatch(ranked, /Saved London|AXWindow/);
+	assert.ok(ranked.indexOf('[4] AXButton "Save"') < ranked.indexOf('[3] AXButton "Cancel"'));
+	assert.ok(ranked.includes('[5] AXTextField "City" = "London"'));
+	// Static text is shown when explicitly requested.
+	const withText = compactAX(nodes, undefined, { view: "actionable", goal: "Save", includeStaticText: true });
+	assert.match(withText, /# text\n\[2\] AXStaticText = "Saved London"/);
+	// A query is an explicit request for text too.
+	const queried = compactAX(nodes, "saved", { view: "actionable" });
+	assert.match(queried, /\[2\] AXStaticText = "Saved London"/);
+	// Default full view is unchanged.
+	assert.match(compactAX(nodes), /AXStaticText/);
+});
+
 test("only the newest CUA AX tree reaches the model, preserving errors and session history", () => {
 	const messages = Array.from({ length: 10 }, (_, i) => ({
 		role: "toolResult" as const, toolName: i === 0 ? "cua_launch_app" : i === 1 ? "cua_batch" : "cua_get_window_state",

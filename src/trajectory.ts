@@ -11,6 +11,7 @@ import { isUnverified, knownOffSpace, markUnverified, reconcileBlock, recordRead
 import { fallbackBlock, noteFallback, noteInput, sendBlock } from "./guards.js";
 import { goalObservation, type GoalObservation } from "./goal-observation.js";
 import { maxCandidates, pickDecision } from "./decision.js";
+import { attachTimings, timed, withTimings } from "./metrics.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, selectorOf, shortlist, supportedFor } from "./decision-targets.js";
 
 const text = Type.String({ minLength: 1 });
@@ -311,8 +312,8 @@ async function smartTarget(pid: number, windowId: number, nodes: AXNode[], step:
 		throw new Error("Smart replay cannot retarget this action.");
 	}
 	const candidates = shortlist(nodes, selector, maxCandidates);
-	const choice = await pickDecision(`Recorded control: ${labelOf(selector)}`, "Which option is the same control as the recorded control, including a rename? Do not choose a merely related control.",
-		candidates.map((node, i) => ({ id: `c${i}`, label: labelOf(node) })), signal);
+	const choice = await timed("decision", () => pickDecision(`Recorded control: ${labelOf(selector)}`, "Which option is the same control as the recorded control, including a rename? Do not choose a merely related control.",
+		candidates.map((node, i) => ({ id: `c${i}`, label: labelOf(node) })), signal));
 	if (!choice) throw new Error("Smart replay found no confident replacement.");
 	const chosen = selectorOf(candidates[Number(choice.slice(1))]);
 	// The user may have changed the window while Zen was deciding. Do not use the old index.
@@ -324,6 +325,11 @@ async function smartTarget(pid: number, windowId: number, nodes: AXNode[], step:
 }
 
 export async function replay(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => replayInner(path, params, delay, validate, signal, smart));
+	return attachTimings(value, timings);
+}
+
+async function replayInner(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false): Promise<CuaResult> {
 	if (recording) throw new Error("Stop the active recording before replay.");
 	const file = join(directory(path), "skill.json");
 	const skill: unknown = JSON.parse(await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -334,15 +340,68 @@ export async function replay(path: string, params: Record<string, string>, delay
 	const unused = new Set(Object.keys(params));
 	const steps = skill.steps.map((step) => prepare(step, params, unused, validate));
 	if (unused.size) throw new Error(`Unknown skill argument: ${[...unused].join(", ")}`);
-	const running = await apps(signal);
+	let running = await apps(signal);
+	// Deterministic replay is one executor for the whole recorded flow: app and
+	// window discovery are reused across steps that cannot change them, so a
+	// form-fill skill spends its RPCs on the AX reads and actions, not on
+	// re-listing the same apps and windows before every field. A step that can
+	// open/close windows (launch, hotkey, press_key, a click that navigates)
+	// invalidates only what it can affect.
+	const windowCache = new Map<number, Awaited<ReturnType<typeof windows>>>();
 	let decisionAttempts = 0;
-	for (const [i, step] of steps.entries()) {
+	for (let i = 0; i < steps.length; i++) {
+		const step = steps[i];
 		signal?.throwIfAborted();
 		if (i && delay) await sleep(delay, undefined, { signal });
 		try {
 			const { pid } = unique(running.filter((a) => a.bundle_id === step.bundle_id), step.bundle_id);
-			const candidates = await windows(pid, signal);
-			const { window_id } = unique(candidates.filter((w) => !step.window_title || w.title === step.window_title), "matching window");
+			const titled = (list: Awaited<ReturnType<typeof windows>>) => list.filter((w) => !step.window_title || w.title === step.window_title);
+			let candidates = windowCache.get(pid);
+			if (!candidates || !titled(candidates).length) {
+				candidates = await windows(pid, signal);
+				windowCache.set(pid, candidates);
+			}
+			const { window_id } = unique(titled(candidates), "matching window");
+			// Deterministic fast path: a run of consecutive field writes on the
+			// same recorded window resolves against ONE fresh snapshot and goes
+			// to the driver as ONE run_steps call. No model, no per-field read.
+			// Only plain set_value steps qualify (no typing/keyboard/navigation,
+			// no smart retargeting, no inter-step delay), so the recorded order
+			// and targets are preserved exactly.
+			if (!smart && !delay && step.tool === "cua_set_value" && step.selector) {
+				const run = [i];
+				while (run.length < 16) {
+					const next = steps[run[run.length - 1] + 1];
+					if (!next || next.tool !== "cua_set_value" || !next.selector ||
+						next.bundle_id !== step.bundle_id || (next.window_title ?? "") !== (step.window_title ?? "")) break;
+					run.push(run[run.length - 1] + 1);
+				}
+				if (run.length > 1) {
+					const { result: writeRead, nodes } = await scanWindow(pid, window_id, signal);
+					checkResult(writeRead);
+					const wireSteps: Args[] = run.map((index) => {
+						const item = steps[index];
+						const write: Args = { ...item.args, pid, window_id, element_index: resolveSelector(nodes, item.selector!) };
+						const blocked = inputBlock("set_value", write);
+						if (blocked) throw new Error(`step ${index + 1} (${item.tool}): ${blocked}`);
+						return { tool: "set_value", args: wireArgs(write).wire };
+					});
+					const batchResult = await dispatch("run_steps", {
+						pid, window_id, steps: wireSteps, observe: { include_screenshot: false, since: null },
+					}, { signal });
+					checkResult(batchResult);
+					const details = batchResult.details as { steps?: Array<{ ok?: boolean; message?: string }>; observation?: { ok?: boolean; state?: Record<string, unknown> } };
+					if (!Array.isArray(details.steps) || !details.steps.length || details.steps.some((entry) => entry?.ok !== true)) {
+						throw new Error(details.steps?.find((entry) => entry?.ok !== true)?.message ?? "Batched field write was not confirmed.");
+					}
+					const state = details.observation?.state;
+					if (details.observation?.ok && state?.pid === pid && state?.window_id === window_id) {
+						recordRead(pid, window_id, { details: state, content: [] }, {});
+					}
+					i += run.length - 1;
+					continue;
+				}
+			}
 			const args: Args = { ...step.args, pid };
 			if (step.selector) {
 				const { result, nodes } = await scanWindow(pid, window_id, signal);
@@ -368,6 +427,14 @@ export async function replay(path: string, params: Record<string, string>, delay
 			// Only send a delay the recording actually captured. Forcing 0 here made
 			// synthesized keystrokes fire in one burst and get dropped by terminals.
 			checkResult(await dispatch(name, wire, { signal }, args));
+			if (step.tool === "cua_launch_app" || step.tool === "cua_hotkey" || step.tool === "cua_press_key") {
+				windowCache.clear();
+				running = await apps(signal).catch(() => running);
+			} else if (step.tool.endsWith("click") || step.tool === "cua_scroll") {
+				// A click can navigate or open a sheet whose title changes; re-list
+				// this app's windows on its next step, keep the other apps cached.
+				windowCache.delete(pid);
+			}
 		} catch (error) {
 			signal?.throwIfAborted();
 			throw new Error(`Replay stopped at step ${i + 1} (${step.tool}): ${error instanceof Error ? error.message : error}`);

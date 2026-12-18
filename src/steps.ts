@@ -1,6 +1,7 @@
 import { axResult, compactAX } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
 import { noteFallback, noteInput } from "./guards.js";
+import { attachTimings, recordTiming, withTimings } from "./metrics.js";
 import { inputBlock, isRecording, mutatingTools, wireArgs } from "./trajectory.js";
 import { confirmSpace, knownOffSpace, markUnverified, recordRead, unverifiedReason, withNotes } from "./windows.js";
 
@@ -40,6 +41,11 @@ function unsupported(result: CuaResult, tool: string): CuaResult | undefined {
  * here; a stale index refuses the whole batch before any input is sent.
  */
 export async function runSteps(params: RunSteps, signal?: AbortSignal): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => runStepsInner(params, signal));
+	return attachTimings(value, timings);
+}
+
+async function runStepsInner(params: RunSteps, signal?: AbortSignal): Promise<CuaResult> {
 	const { pid, window_id, steps, observe, ...rest } = params;
 	if (isRecording()) return error("Stop the recording before cua_run_steps: recorded workflows need one action per call.", { dispatched: false });
 	const stepArgs: Args[] = steps.map(({ args = {} }) => {
@@ -101,7 +107,10 @@ export async function runSteps(params: RunSteps, signal?: AbortSignal): Promise<
 		const read = { content: [], details: state } as CuaResult;
 		await confirmSpace(statePid, stateWindow, state, signal);
 		const { nodes, diff, notes } = recordRead(statePid, stateWindow, read, { query, role: "observation", since: observation?.since !== null });
-		out = withNotes(axResult(out, diff ?? compactAX(nodes, query), { pid: statePid, window_id: stateWindow, snapshot_id: state.snapshot_id, ui_tree_revision: state.ui_tree_revision, on_current_space: state.on_current_space, off_space_staleness: state.off_space_staleness, query, ax_role: "observation" }), notes);
+		const started = performance.now();
+		const body = diff ?? compactAX(nodes, query);
+		recordTiming("compact", performance.now() - started);
+		out = withNotes(axResult(out, body, { pid: statePid, window_id: stateWindow, snapshot_id: state.snapshot_id, ui_tree_revision: state.ui_tree_revision, on_current_space: state.on_current_space, off_space_staleness: state.off_space_staleness, query, ax_role: "observation" }), notes);
 	} else if (observation) {
 		lines.push("No observation was returned. Read the window before further input.");
 	}

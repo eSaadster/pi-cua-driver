@@ -43,6 +43,9 @@ const ReadParams = {
 	since: Type.Optional(Type.String({ minLength: 1, description: "\"latest\" or an earlier snapshot_id of this window: return only what changed. Use it for re-reads after acting." })),
 	max_elements: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Cap on AX nodes walked (driver default 250)" })),
 	max_depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 64, description: "Cap on AX walk depth" })),
+	view: Type.Optional(Type.Union([Type.Literal("full"), Type.Literal("actionable")], { description: "Display view: full (default tree order) or actionable (controls only, goal-ranked; static text omitted unless requested or query names it)." })),
+	goal: Type.Optional(Type.String({ maxLength: 400, description: "Short intent used only to order actionable controls in the display; never sent to a model." })),
+	include_static_text: Type.Optional(Type.Boolean({ description: "Include static-text rows in the actionable view. Default false unless query is set; full view includes them by default." })),
 	session: OptionalSession,
 };
 
@@ -128,8 +131,8 @@ const cuaGetWindowState = defineTool({
 		...ReadParams,
 	}),
 	async execute(_id, params, signal) {
-		const { pid, window_id, mode = "ax", image_out, query, since, max_elements, max_depth, session } = params;
-		if (mode !== "vision") return readWindow(pid, window_id, signal, { mode, image_out, query, since, max_elements, max_depth, session });
+		const { pid, window_id, mode = "ax", image_out, query, since, max_elements, max_depth, session, view, goal, include_static_text } = params;
+		if (mode !== "vision") return readWindow(pid, window_id, signal, { mode, image_out, query, since, max_elements, max_depth, session, view, goal, includeStaticText: include_static_text });
 		return callTool("get_window_state", { pid, window_id, capture_mode: mode, screenshot_out_file: image_out }, { signal, raw: true });
 	},
 });
@@ -142,8 +145,8 @@ const cuaGetAccessibilityTree = defineTool({
 	promptGuidelines: ["Retry an empty Chromium or Electron AX tree once before falling back to pixels."],
 	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam, query: OptionalQuery, ...ReadParams }),
 	async execute(_id, params, signal) {
-		const { pid, window_id, query, since, max_elements, max_depth, session } = params;
-		return readWindow(pid, window_id, signal, { query, since, max_elements, max_depth, session });
+		const { pid, window_id, query, since, max_elements, max_depth, session, view, goal, include_static_text } = params;
+		return readWindow(pid, window_id, signal, { query, since, max_elements, max_depth, session, view, goal, includeStaticText: include_static_text });
 	},
 });
 

@@ -1,4 +1,5 @@
 import type { CuaResult } from "./client.js";
+import { goalTokens } from "./prefilter.js";
 
 export interface Selector {
 	role: string;
@@ -79,7 +80,16 @@ function render(node: AXNode): string {
 	return fields.join(" ");
 }
 
-export function compactAX(nodes: AXNode[], query?: string): string {
+export interface CompactOptions {
+	/** "full" (default) keeps the existing tree-order view. "actionable" lists controls only. */
+	view?: "full" | "actionable";
+	/** Goal text used to rank actionable controls whose label matches it first. */
+	goal?: string;
+	/** Include static text rows. In "full" view default true; in "actionable" view default only when query is set. */
+	includeStaticText?: boolean;
+}
+
+function renderCompact(nodes: AXNode[], query: string | undefined, allowStatic: boolean): string {
 	const needle = query?.trim().toLowerCase();
 	// Emitted ancestors (for indentation) and labelled containers not yet printed.
 	const ancestors: number[] = [];
@@ -117,7 +127,7 @@ export function compactAX(nodes: AXNode[], query?: string): string {
 			if (name) scopes.push({ depth, key });
 			continue;
 		}
-		if (role === "AXStaticText" ? !value?.trim() : !controls.has(role)) continue;
+		if (role === "AXStaticText" ? (!allowStatic || !value?.trim()) : !controls.has(role)) continue;
 		const body = render(node);
 		if (needle && !body.toLowerCase().includes(needle)) continue;
 		// Print each still-open labelled container once, directly above its first emitted control.
@@ -127,6 +137,48 @@ export function compactAX(nodes: AXNode[], query?: string): string {
 		if (full || !push(node, body)) break;
 	}
 	return lines.join("\n");
+}
+
+function nodeText(node: AXNode): string {
+	return [node.title, node.label, node.value, node.placeholder, node.identifier].filter((part): part is string => Boolean(part)).join(" ");
+}
+
+export function compactAX(nodes: AXNode[], query?: string, options: CompactOptions = {}): string {
+	if (options.view !== "actionable") {
+		// Default stays byte-for-byte the tree-order view. Only an explicit
+		// includeStaticText:false drops text rows here.
+		return renderCompact(nodes, query, options.includeStaticText !== false);
+	}
+	const includeStatic = options.includeStaticText ?? Boolean(query?.trim());
+	const goalSet = new Set(goalTokens(options.goal ?? ""));
+	const actionable = nodes.filter((node) => controls.has(node.role));
+	let matched: AXNode[] = [];
+	let rest: AXNode[] = actionable;
+	if (goalSet.size && actionable.length) {
+		// The goal and the labels are untrusted strings; this only orders rows.
+		// A matching label is shown first, the rest stay available below it, so
+		// nothing is hidden from the model that the full view would show.
+		const scored = actionable.map((node, index) => {
+			let hits = 0;
+			for (const word of new Set(goalTokens(nodeText(node)))) if (goalSet.has(word)) hits++;
+			return { node, index, hits };
+		});
+		if (scored.some(({ hits }) => hits > 0)) {
+			matched = scored.filter(({ hits }) => hits > 0).sort((a, b) => b.hits - a.hits || a.index - b.index).map(({ node }) => node);
+			rest = scored.filter(({ hits }) => hits === 0).map(({ node }) => node);
+		}
+	}
+	const groups: Array<{ header: string; body: string }> = [];
+	const matchedBody = matched.length ? renderCompact(matched, query, false) : "";
+	const restBody = rest.length ? renderCompact(rest, query, false) : "";
+	if (matchedBody) groups.push({ header: "# matching controls", body: matchedBody });
+	if (restBody) groups.push({ header: matchedBody ? "# other controls" : "", body: restBody });
+	if (includeStatic) {
+		const statics = nodes.filter((node) => node.role === "AXStaticText" && node.value?.trim());
+		const staticBody = statics.length ? renderCompact(statics, query, true) : "";
+		if (staticBody) groups.push({ header: groups.length ? "# text" : "", body: staticBody });
+	}
+	return groups.map(({ header, body }) => header ? `${header}\n${body}` : body).join("\n");
 }
 
 const headerKeys = ["snapshot_id", "ui_tree_revision", "on_current_space", "query", "ax_role"] as const;

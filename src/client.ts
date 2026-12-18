@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { callDaemon, closeDaemonConnection } from "./daemon.js";
+import { timed } from "./metrics.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -74,6 +75,16 @@ let retryDiscoveryAt = 0;
 
 /** Use the daemon directly when available. Never retry an action after dispatch. */
 export async function callTool(
+	toolName: string,
+	args: Record<string, unknown> | undefined,
+	options?: { signal?: AbortSignal; timeout?: number; raw?: boolean },
+): Promise<CuaResult> {
+	// Record both the total driver time and the per-tool split for the active
+	// composite call (goal, read, batch, replay). No active trace: no overhead.
+	return timed("rpc", () => timed(`rpc.${toolName}`, () => callToolInner(toolName, args, options)));
+}
+
+async function callToolInner(
 	toolName: string,
 	args: Record<string, unknown> | undefined,
 	options?: { signal?: AbortSignal; timeout?: number; raw?: boolean },

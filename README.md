@@ -24,6 +24,15 @@ In a local test, `get_screen_size` took a median of 0.32 ms over a warm socket a
 
 The [live benchmark](scripts/bench/README.md) reports end-to-end time for Chrome goals and breaks out model time.
 
+### Loop overhead changes
+
+- **Local choice before Zen.** `cua_execute_goal` first runs a deterministic scorer over the approved option labels. When the goal fully names one label and no other option is close (including the more-specific `General Settings` over `General` case), it acts without a Zen request. Ambiguous or partial matches still go to Zen.
+- **Coalesced reads, cached parse.** Concurrent identical window reads join one in-flight driver request; a repeated read of the same `snapshot_id` reuses its parsed nodes/signature. Follow-up reads after a Zen decision and settle polls ask for `since:"latest"` diffs.
+- **Readiness polls instead of fixed sleeps.** Settle polling starts at 10 ms and backs off to 240 ms; launch window discovery retries at 0/30/80/150 ms.
+- **Compiled replay.** A recorded skill's consecutive `cua_set_value` steps on one window resolve from one fresh snapshot and run in one `run_steps` driver request. Replay also reuses app/window discovery across steps that cannot change it.
+- **Actionable AX view.** `cua_get_window_state` and `cua_get_accessibility_tree` accept `view:"actionable"`, optional `goal`, and `include_static_text`. Controls are listed first (goal-matching labels first) and static text is omitted unless requested or named by `query`; the default `full` view is unchanged.
+- **Stage timings.** Composite results include `details.timings_ms` with `total_ms` and per-stage `rpc`, `rpc.<tool>`, `driver` (when reported), `parse`, `compact`, `decision` and `settle` samples. `scripts/verify/perf.mjs` reports median per-stage times.
+
 If Pi is already open, run `/reload`. If an older workflow stores numeric indices, record it again to create a `skill.json` for `/cua-run`.
 
 ## Install on macOS

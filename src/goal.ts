@@ -4,6 +4,8 @@ import type { CuaResult } from "./client.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, supportedFor } from "./decision-targets.js";
 import { pickDecision } from "./decision.js";
 import { goalObservation, settleGoalObservation, structuralSignature, type GoalObservation } from "./goal-observation.js";
+import { attachTimings, timed, timedSync, withTimings } from "./metrics.js";
+import { pickLocal } from "./prefilter.js";
 import { scanWindow, snapshotToken } from "./windows.js";
 
 type Action = { target: Selector } & ({ action: "press" } | { action: "set_value"; value: string });
@@ -31,6 +33,11 @@ function visible(nodes: AXNode[], selector: Selector): AXNode | undefined {
 }
 
 export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSignal): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => executeGoalInner(goal, invoke, signal));
+	return attachTimings(value, timings);
+}
+
+async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal): Promise<CuaResult> {
 	// A role-only completion selector is valid when that role is unique in the window.
 	if (!goal.done.target.role || goal.allow.some(({ target }) => !named(target))) {
 		throw new Error("Each goal selector needs a role and a title, label or identifier.");
@@ -47,8 +54,8 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 	let attempted = false;
 	const decisions: Array<{ step: number; source: DecisionSource; action?: number }> = [];
 
-	async function read() {
-		const snap = await scanWindow(pid, window_id, runSignal);
+	async function read(since?: boolean) {
+		const snap = await scanWindow(pid, window_id, runSignal, since ? { since: "latest" } : {});
 		checkResult(snap.result);
 		nodes = snap.nodes;
 	}
@@ -67,7 +74,7 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 	}
 
 	function result(status: "done" | "stopped", reason?: string): CuaResult {
-		const tree_markdown = compactAX(nodes);
+		const tree_markdown = timedSync("compact", () => compactAX(nodes));
 		const summary = `${status === "done" ? "Goal verified" : `Goal stopped: ${reason}`} (${used.size} actions completed).`;
 		const warning = attempted ? "\nThe last action may have run. Inspect the window before retrying." : "";
 		const details = { pid, window_id, status, completed: used.size, error: reason, attempted_unverified: attempted, decisions, tree_markdown };
@@ -100,10 +107,19 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 				choice = options[0].id;
 				source = "deterministic";
 			} else {
-				// A real branch. Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
-				const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
-				choice = await pickDecision(state, "Which currently available, approved action advances the stated goal right now?", options, runSignal);
-				source = choice ? "jev" : "abstain";
+				// A real branch. First try the local deterministic scorer: it only
+				// answers when the goal fully names one approved label and no other
+				// option is close. Ambiguity escalates to Zen unchanged.
+				const local = pickLocal(goal.goal, options);
+				if (local) {
+					choice = local.choice;
+					source = "deterministic";
+				} else {
+					// Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
+					const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
+					choice = await timed("decision", () => pickDecision(state, "Which currently available, approved action advances the stated goal right now?", options, runSignal));
+					source = choice ? "jev" : "abstain";
+				}
 			}
 			decisions.push({ step, source, ...(choice && { action: Number(choice.slice(1)) }) });
 			if (!choice) return result("stopped", "no confident next action");
@@ -111,7 +127,9 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 			const action = goal.allow[i];
 			// The window may have changed while the model decided. A local choice uses the read it was made from.
 			if (source === "jev") {
-				await read();
+				// A diff against the snapshot the decision saw: the driver still
+				// re-reads the live tree, but only changed rows come back.
+				await read(true);
 				if (finished()) break;
 			}
 			const node = visible(nodes, action.target);

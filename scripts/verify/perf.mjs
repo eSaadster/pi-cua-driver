@@ -106,6 +106,7 @@ async function child(dist, fixtureName, zenMs, runs, ordered) {
 	extension({ registerTool: (t) => tools.set(t.name, t), registerCommand() {}, on() {} });
 	const goal = tools.get("cua_execute_goal");
 	const samples = [];
+	const stageSamples = new Map();
 	let passed = 0;
 	for (let i = 0; i < runs; i++) {
 		screen = 0; field = ""; readyAt = 0;
@@ -115,9 +116,19 @@ async function child(dist, fixtureName, zenMs, runs, ordered) {
 		const ms = performance.now() - t0;
 		if (result.details.status === "done") passed++;
 		samples.push({ ms, rpcs: rpcs - before.rpcs, reads: reads - before.reads, observes: observes - before.observes, zen: zenCalls - before.zenCalls });
+		// Per-stage timings surfaced by the extension (rpc, parse, compact, decision, settle...).
+		const stages = result.details?.timings_ms?.stages ?? {};
+		for (const [stage, sample] of Object.entries(stages)) {
+			if (!stageSamples.has(stage)) stageSamples.set(stage, []);
+			stageSamples.get(stage).push(sample.ms);
+		}
 	}
 	const q = (k, p) => { const v = samples.map((s) => s[k]).sort((a, b) => a - b); return +v[Math.max(0, Math.ceil(v.length * p) - 1)].toFixed(1); };
-	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms", 0.5), wall_ms_p95: q("ms", 0.95), rpcs: q("rpcs", 0.5), ax_reads: q("reads", 0.5) + q("observes", 0.5), zen_calls: q("zen", 0.5) }));
+	const stages = Object.fromEntries([...stageSamples].sort(([a], [b]) => a.localeCompare(b)).map(([stage, values]) => {
+		values.sort((a, b) => a - b);
+		return [stage, +values[Math.max(0, Math.ceil(values.length * 0.5) - 1)].toFixed(2)];
+	}));
+	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms", 0.5), wall_ms_p95: q("ms", 0.95), rpcs: q("rpcs", 0.5), ax_reads: q("reads", 0.5) + q("observes", 0.5), zen_calls: q("zen", 0.5), stages_ms_p50: stages }));
 	server.close();
 	await rm(dir, { recursive: true, force: true });
 	process.exit(0);

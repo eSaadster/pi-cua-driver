@@ -42,6 +42,7 @@ let afterAction: (name: string) => void = () => {};
 let tokenSnapshots = false;
 let mockScreenshots = false;
 let beforeRead = () => {};
+let holdRead: Promise<void> | undefined;
 let failedFusedStep = false;
 let lostFusedReply = false;
 // Per-test overrides of a tool's structuredContent, and extra read metadata.
@@ -58,7 +59,7 @@ const zen: Array<{ model: string; state: string; questions: { pick: { criteria: 
 let zenReply: (body: { state: string; questions: { pick: { criteria: Record<string, null> } } }) => unknown = () => { throw new Error("Unexpected Zen request") };
 const server = createServer((socket) => {
 	connections++;
-	createInterface({ input: socket }).on("line", (line) => {
+	createInterface({ input: socket }).on("line", async (line) => {
 		const request = JSON.parse(line);
 		const setup = ["set_agent_cursor_enabled", "get_config", "set_config"].includes(request.name);
 		if (setup) setupRequests.push(request);
@@ -81,6 +82,7 @@ const server = createServer((socket) => {
 			}
 		}
 		if (request.name === "get_window_state") beforeRead();
+		if (request.name === "get_window_state" && holdRead) await holdRead;
 		if (request.name === "start_recording") recordingDir = request.args.output_dir;
 		if (request.name === "stop_recording") recordingDir = undefined;
 		const windows = [{ pid: currentPid, window_id: currentWindow, title: "Form" }];
@@ -161,6 +163,7 @@ beforeEach(() => {
 	failAt = 0;
 	afterAction = () => {};
 	beforeRead = () => {};
+	holdRead = undefined;
 	tokenSnapshots = false;
 	mockScreenshots = false;
 	failedFusedStep = false;
@@ -201,7 +204,11 @@ const batch = {
 test("batch shares a warm socket and dispatches ordered actions with matching schemas", async () => {
 	assert.deepEqual(await getDaemonStatus(), { running: true, socketPath: path });
 	const result = await execute("cua_batch", batch);
-	assert.deepEqual(result.details, { completed: 3 });
+	const { timings_ms, ...batchDetails } = result.details as Record<string, unknown> & { timings_ms?: { stages?: Record<string, { count?: number }> } };
+	assert.deepEqual(batchDetails, { completed: 3 });
+	// Per-stage timings ride along without changing the batch contract.
+	assert.equal(timings_ms?.stages?.rpc?.count, 3);
+	assert.ok(Object.keys(timings_ms?.stages ?? {}).some((stage) => stage.startsWith("rpc.")));
 	assert.equal(connections, 1);
 	assert.deepEqual(setupRequests.map(({ name, args }) => [name, args]), [
 		["set_agent_cursor_enabled", { enabled: false, cursor_id: "default" }], ["get_config", {}],
@@ -354,6 +361,30 @@ test("recording captures pre-action selectors and /cua-run remaps changed IDs wi
 	assert.equal(requests.at(-1)?.name, "get_window_state");
 });
 
+test("replay compiles consecutive field writes into one run_steps request on one fresh snapshot", async () => {
+	tokenSnapshots = true;
+	const path = join(dir, ".pi", "cua-trajectories", "two-fields");
+	await mkdir(path, { recursive: true });
+	await writeFile(join(path, "skill.json"), JSON.stringify({ version: 1, steps: [
+		{ tool: "cua_set_value", bundle_id: "test.app", window_title: "Form", selector: { role: "AXTextField", title: "Café", label: "Search" }, args: { value: "Paris" } },
+		{ tool: "cua_set_value", bundle_id: "test.app", window_title: "Form", selector: { role: "AXTextField", title: "Name" }, args: { value: "Sam" } },
+	] }));
+	currentTree = '- [5] AXTextField "Café" (Search) [actions=[press]]\n- [8] AXTextField "Name" [actions=[press]]';
+	requests.length = 0;
+	const result = await execute("cua_replay_trajectory", { path });
+	assert.equal(result.details.completed, 2);
+	const batch = requests.filter((r) => r.name === "run_steps");
+	assert.equal(batch.length, 1);
+	assert.deepEqual((batch[0].args.steps as Array<{ tool: string; args: Record<string, unknown> }>).map((s) => [s.tool, s.args.value]), [["set_value", "Paris"], ["set_value", "Sam"]]);
+	assert.ok((batch[0].args.steps as Array<{ args: Record<string, unknown> }>).every((s) => typeof s.args.element_token === "string"));
+	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 1);
+	assert.equal(requests.filter((r) => r.name === "set_value").length, 0);
+	const timings = result.details.timings_ms as { stages: Record<string, { count: number }> };
+	// The pre-action read and the run_steps observation are two snapshots.
+	assert.equal(timings.stages.parse?.count, 2);
+	assert.equal(timings.stages.compact, undefined);
+});
+
 test("query returns only matching controls and does not expose unpruned raw text", async () => {
 	const result = await execute("cua_get_accessibility_tree", { ...target, query: "Search" });
 	assert.equal(requests[0].args.query, "Search");
@@ -501,12 +532,27 @@ test("cua_execute_goal follows free decisions over approved controls, verifies c
 	step = 0;
 	currentTree = '[3] AXLink "Settings"\n[8] AXTab "General"\n[9] AXTextField (City) = ""';
 	afterAction = () => { currentTree = screens[3]; };
-	const branched = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
+	// Several controls are visible, but the goal fully names one approved label:
+	// the local scorer picks "City" without a network decision.
+	const localBranch = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
+	assert.equal(localBranch.details.status, "done", JSON.stringify(localBranch.content));
+	assert.equal(zen.length, 0);
+	assert.deepEqual((localBranch.details.decisions as Array<{ source: string }>).map((d) => d.source), ["deterministic"]);
+	assert.deepEqual(JSON.parse(JSON.stringify(requests.filter((r) => r.name === "set_value").map((r) => r.args.value))), ["Oslo"]);
+
+	// A real branch where no label is named still goes to Zen. Only the goal
+	// text and control labels reach Zen; the set_value payload never does.
+	requests.length = 0;
+	step = 0;
+	zen.length = 0;
+	currentTree = '[3] AXLink "Settings"\n[8] AXTab "General"\n[9] AXTextField (City) = ""';
+	afterAction = () => { currentTree = screens[3]; };
+	zenReply = () => ({ usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a2", confidence: 1, probabilities: { a0: 0, a1: 0, a2: 1, none: 0 } } } });
+	const branched = await execute("cua_execute_goal", { ...target, goal: "Finish the form now", allow, done });
 	assert.equal(branched.details.status, "done", JSON.stringify(branched.content));
 	assert.equal(zen.length, 1);
 	assert.deepEqual((branched.details.decisions as Array<{ source: string }>).map((d) => d.source), ["jev"]);
-	assert.deepEqual([...new Set(zen.map((call) => call.questions.pick.criteria.a2).filter(Boolean))],
-		['set_value {"role":"AXTextField","label":"City"}']);
+	assert.equal(zen[0].questions.pick.criteria.a2, 'set_value {"role":"AXTextField","label":"City"}');
 	assert.ok(zen.every((call) => !JSON.stringify(call).includes('"Oslo"')));
 	assert.deepEqual(JSON.parse(zen[0].state).completed, []);
 
@@ -624,12 +670,35 @@ test("fused navigation polls through changed loading trees until a control or th
 });
 
 function branchGoal() {
-	const goal = prepareTokenGoal();
+	const goal = { ...prepareTokenGoal(), goal: "Continue the flow" };
 	currentTree = '[3] AXLink "Settings"\n[6] AXLink "Help"';
 	goal.allow.push({ action: "press", target: { role: "AXLink", title: "Help" } });
 	zenReply = () => ({ usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a0", confidence: 1, probabilities: { a0: 1, a1: 0, none: 0 } } } });
 	return goal;
 }
+
+test("cua_execute_goal picks a fully named approved control locally without calling Zen", async () => {
+	const goal = {
+		...target, goal: "Open Help",
+		allow: [
+			{ action: "press", target: { role: "AXLink", title: "Settings" } },
+			{ action: "press", target: { role: "AXLink", title: "Help" } },
+		],
+		done: { target: { role: "AXStaticText", title: "Done" } },
+	};
+	currentTree = '[3] AXLink "Settings"\n[6] AXLink "Help"';
+	afterAction = () => { currentTree = tokenDone; };
+	zenReply = () => { throw new Error("Zen must not be called when the local scorer is decisive"); };
+	const invoked: string[] = [];
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		invoked.push(name);
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "done", JSON.stringify({ details: result.details, text: result.content }));
+	assert.equal(zen.length, 0);
+	assert.deepEqual(result.details.decisions, [{ step: 1, source: "deterministic", action: 1 }]);
+	assert.deepEqual(invoked, ["cua_click"]);
+});
 
 test("a control that disappears during the decision stops before any mutation", async () => {
 	const goal = branchGoal();
@@ -1007,6 +1076,38 @@ test("a composer gets one send until a later read shows it changed; Shift+Return
 	currentTree = composer();
 	await execute("cua_get_window_state", target);
 	assert.equal((await execute("cua_press_key", send)).isError, false);
+});
+
+test("concurrent identical reads join one in-flight AX walk and carry per-stage timings", async () => {
+	let release!: () => void;
+	holdRead = new Promise<void>((resolve) => { release = resolve; });
+	const first = execute("cua_get_window_state", target);
+	const second = execute("cua_get_window_state", target);
+	// Let both callers subscribe while the single driver read is still pending.
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 1);
+	release();
+	const [a, b] = await Promise.all([first, second]);
+	assert.equal(a.details.tree_markdown, b.details.tree_markdown);
+	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 1);
+	const timings = a.details.timings_ms as { stages: Record<string, { count: number; ms: number }>; total_ms: number };
+	assert.equal(timings.stages.rpc.count, 1);
+	assert.equal(timings.stages["rpc.get_window_state"].count, 1);
+	assert.equal(timings.stages.compact.count, 1);
+	assert.ok(timings.total_ms >= 0);
+	holdRead = undefined;
+});
+
+test("a repeated read of the same snapshot reuses the parsed AX nodes", async () => {
+	holdRead = undefined;
+	const first = await execute("cua_get_window_state", target);
+	const parseFirst = (first.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse;
+	assert.equal(parseFirst?.count, 1);
+	// Same tree text and no snapshot id: the content-keyed cache avoids reparsing.
+	const second = await execute("cua_get_window_state", target);
+	const parseSecond = (second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse;
+	assert.equal(parseSecond, undefined);
+	assert.equal(second.details.tree_markdown, first.details.tree_markdown);
 });
 
 test("bash calls to the raw cua-driver CLI are refused, except read-only diagnostics", async () => {

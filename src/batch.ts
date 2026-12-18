@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { callTool, type CuaResult } from "./client.js";
 import { getWindowAX, isUnverified } from "./windows.js";
+import { attachTimings, withTimings } from "./metrics.js";
 
 interface Batch {
 	pid?: number;
@@ -58,6 +59,11 @@ function input(batch: Batch, tool: string, args: Record<string, unknown>) {
 }
 
 export async function runBatch(batch: Batch, invoke: Invoke, signal?: AbortSignal, validate?: Validate): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => runBatchInner(batch, invoke, signal, validate));
+	return attachTimings(value, timings);
+}
+
+async function runBatchInner(batch: Batch, invoke: Invoke, signal?: AbortSignal, validate?: Validate): Promise<CuaResult> {
 	const { actions, delay_ms = 0 } = batch;
 	// Validate every step before the first input, so a bad step 3 cannot leave steps 1-2 applied.
 	if (validate) {

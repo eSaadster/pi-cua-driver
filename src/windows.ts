@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { axResult, compactAX, parseAX, type AXNode, type Selector } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
+import { attachTimings, recordTiming, timedSync, withTimings } from "./metrics.js";
 import { structuralSignature } from "./goal-observation.js";
 
 export interface WindowInfo {
@@ -51,6 +52,8 @@ export function clearSnapshots(): void {
 	superseded.clear();
 	unverified.clear();
 	offSpacePids.clear();
+	parsedReads.clear();
+	readFlights.clear();
 }
 
 export function snapshotOf(pid: number, windowId: number): Readonly<Snapshot> | undefined {
@@ -238,6 +241,10 @@ interface ReadOptions {
 	max_depth?: number;
 	session?: string;
 	role?: SnapshotRole;
+	/** "actionable" lists controls first (goal-ranked) and omits static text unless requested. */
+	view?: "full" | "actionable";
+	goal?: string;
+	includeStaticText?: boolean;
 }
 
 export function stripScreenshots(result: CuaResult): CuaResult {
@@ -262,7 +269,122 @@ export async function confirmSpace(pid: number, window_id: number, details: Reco
 	details.on_current_space = window ? window.on_current_space !== false : false;
 }
 
-export async function scanWindow(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}) {
+// Parsed snapshots are immutable for one snapshot_id (the driver issues a new
+// id when the tree changes). Keep the parsed nodes and signature so a repeated
+// read of the same snapshot does not walk the text again. Text equality guards
+// against drivers that reuse an id.
+interface ParsedRead {
+	text: string;
+	nodes: AXNode[];
+	signature: string;
+}
+const parsedReads = new Map<string, ParsedRead>();
+const PARSED_MAX = 16;
+
+function parsedKey(pid: number, windowId: number, snapshotId: string, text: string): string {
+	if (snapshotId !== "unnamed") return `${pid}:${windowId}:${snapshotId}`;
+	// Hash the text for unnamed snapshots so two different trees never share.
+	let h = 2166136261;
+	for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+	return `${pid}:${windowId}:h${(h >>> 0).toString(16)}`;
+}
+
+function rememberParsed(key: string, value: ParsedRead): void {
+	parsedReads.delete(key);
+	parsedReads.set(key, value);
+	while (parsedReads.size > PARSED_MAX) parsedReads.delete(parsedReads.keys().next().value!);
+}
+
+function driverWalkMs(details: Record<string, unknown>): number | undefined {
+	for (const key of ["walk_ms", "ax_walk_ms", "driver_ms", "elapsed_ms"]) {
+		const value = details[key];
+		if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+	}
+	return undefined;
+}
+
+// Coalesce identical concurrent reads. A second caller asking for the same
+// window, mode, query and options while the first RPC is in flight joins that
+// RPC instead of queueing another AX walk behind it. Different queries are
+// separate flights (they are not interchangeable). A caller that aborts leaves
+// the flight; only when every waiter has left is the request cancelled.
+interface ReadFlight {
+	promise: Promise<ScanResult>;
+	controller: AbortController;
+	waiters: number;
+}
+
+interface ScanResult {
+	result: CuaResult;
+	nodes: AXNode[];
+	diff: string | undefined;
+	notes: string[];
+}
+
+const readFlights = new Map<string, ReadFlight>();
+
+function readFlightKey(pid: number, windowId: number, options: ReadOptions): string {
+	return JSON.stringify([
+		pid, windowId, options.mode ?? "ax", options.image_out ?? "", options.query?.trim() || "",
+		options.since ?? "", options.max_elements ?? null, options.max_depth ?? null,
+		options.session ?? "", options.role ?? "live",
+	]);
+}
+
+function joinFlight(flight: ReadFlight, signal?: AbortSignal): Promise<ScanResult> {
+	flight.waiters++;
+	return new Promise<ScanResult>((resolve, reject) => {
+		let settled = false;
+		const leave = () => flight.waiters--;
+		const cleanup = () => signal?.removeEventListener("abort", onAbort);
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			leave();
+			cleanup();
+			if (flight.waiters <= 0) flight.controller.abort(signal?.reason);
+			reject(signal?.reason ?? new Error("The operation was aborted."));
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) return onAbort();
+		flight.promise.then(
+			(value) => {
+				if (settled) return;
+				settled = true;
+				leave();
+				cleanup();
+				resolve(value);
+			},
+			(error) => {
+				if (settled) return;
+				settled = true;
+				leave();
+				cleanup();
+				reject(error);
+			},
+		);
+	});
+}
+
+export function scanWindow(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<ScanResult> {
+	if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("The operation was aborted."));
+	const key = readFlightKey(pid, window_id, options);
+	let flight = readFlights.get(key);
+	if (!flight) {
+		const controller = new AbortController();
+		const entry: ReadFlight = { controller, waiters: 0, promise: undefined as unknown as Promise<ScanResult> };
+		entry.promise = doScanWindow(pid, window_id, controller.signal, options).finally(() => {
+			if (readFlights.get(key) === entry) readFlights.delete(key);
+		});
+		// Keep an observed rejection for the case where every waiter aborts.
+		void entry.promise.catch(() => undefined);
+		readFlights.set(key, entry);
+		flight = entry;
+	}
+	return joinFlight(flight, signal);
+}
+
+async function doScanWindow(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<ScanResult> {
 	const key = `${pid}:${window_id}`;
 	// A failed read leaves no live snapshot: indices from before it are not reused.
 	const prior = snapshots.get(key);
@@ -280,6 +402,8 @@ export async function scanWindow(pid: number, window_id: number, signal?: AbortS
 		...(options.session !== undefined && { session: options.session }),
 	}, { signal, timeout: mode === "som" ? 30_000 : 15_000, raw: true });
 	if (mode === "ax" && !options.image_out) result = stripScreenshots(result);
+	const walkMs = driverWalkMs(result.details);
+	if (walkMs !== undefined) recordTiming("driver", walkMs);
 	if (result.isError) return { result, nodes: [] as AXNode[], diff: undefined as string | undefined, notes: [] as string[] };
 	await confirmSpace(pid, window_id, result.details, signal);
 	return { result, ...recordRead(pid, window_id, result, { query, role: options.role, since: since !== undefined, prior }) };
@@ -327,8 +451,22 @@ export function recordRead(pid: number, window_id: number, result: CuaResult, op
 	let values: Map<number, string> | undefined;
 	const notes: string[] = [];
 	if (read.kind === "full") {
-		nodes = parseAX(read.text);
-		signature = structuralSignature(nodes);
+		const key = parsedKey(pid, window_id, id, read.text);
+		const cached = parsedReads.get(key);
+		if (cached && cached.text === read.text) {
+			nodes = cached.nodes;
+			signature = cached.signature;
+			// Refresh recency for the bounded cache.
+			rememberParsed(key, cached);
+		} else {
+			const parsed = timedSync("parse", () => {
+				const parsedNodes = parseAX(read.text);
+				return { nodes: parsedNodes, signature: structuralSignature(parsedNodes) };
+			});
+			nodes = parsed.nodes;
+			signature = parsed.signature;
+			rememberParsed(key, { text: read.text, ...parsed });
+		}
 	} else {
 		diff = read.text;
 		const sameBase = !!prior && (prior.snapshotId === undefined ? read.baseline === undefined : read.baseline === undefined || read.baseline === prior.snapshotId);
@@ -378,11 +516,19 @@ function mergeDiff(previous: Snapshot | undefined, text: string): AXNode[] {
 }
 
 export async function readWindow(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => readWindowInner(pid, window_id, signal, options));
+	return attachTimings(value, timings);
+}
+
+async function readWindowInner(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<CuaResult> {
 	const { result, nodes, diff, notes } = await scanWindow(pid, window_id, signal, options);
 	if (result.isError) return result;
 	const query = options.query?.trim() || undefined;
 	// A diff read is already a short change list; show it as the driver sent it.
-	const out = axResult(result, diff ?? compactAX(nodes, query), { pid, window_id, query, ax_role: options.role ?? "live" });
+	const at = performance.now();
+	const body = diff ?? compactAX(nodes, query, { view: options.view, goal: options.goal, includeStaticText: options.includeStaticText });
+	recordTiming("compact", performance.now() - at);
+	const out = axResult(result, body, { pid, window_id, query, ax_role: options.role ?? "live" });
 	return withNotes(out, notes);
 }
 
@@ -409,6 +555,11 @@ function rank(w: WindowInfo): number {
 }
 
 export async function launchWithAX(args: Record<string, unknown>, signal?: AbortSignal): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => launchWithAXInner(args, signal));
+	return attachTimings(value, timings);
+}
+
+async function launchWithAXInner(args: Record<string, unknown>, signal?: AbortSignal): Promise<CuaResult> {
 	const { arguments: additional_arguments, ...rest } = args;
 	const launch = await callTool("launch_app", { ...rest, additional_arguments }, { signal, timeout: 15_000 });
 	const pid = launch.details.pid;
@@ -417,7 +568,7 @@ export async function launchWithAX(args: Record<string, unknown>, signal?: Abort
 	let window_id: number | undefined;
 	try {
 		// Cold starts can return before WindowServer exposes the first window.
-		for (const delay of [0, 100, 250]) {
+		for (const delay of [0, 30, 80, 150]) {
 			if (windows.length) break;
 			if (delay) await sleep(delay, undefined, { signal });
 			const listed = await callTool("list_windows", { pid }, { signal });
