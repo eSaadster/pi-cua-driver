@@ -9,7 +9,8 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import type { TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import extension from "../extensions/cua-driver.js";
-import { callTool, getDaemonStatus, type CuaResult } from "../src/client.js";
+import { callTool, getDaemonStatus, resetCliProbes, type CuaResult } from "../src/client.js";
+import * as slack from "./fixtures/slack-dm-0.76.7.js";
 import { closeDaemonConnection } from "../src/daemon.js";
 import { clearSnapshots } from "../src/windows.js";
 
@@ -22,6 +23,8 @@ interface TestTool {
 	execute(id: string, args: object, signal: AbortSignal | undefined, update: undefined, ctx: object): Promise<CuaResult>;
 }
 const tools = new Map<string, TestTool>();
+type Handler = (event: object, ctx: object) => Promise<{ block?: boolean; reason?: string } | void> | void;
+const handlers = new Map<string, Handler[]>();
 const commands = new Map<string, (args: string, ctx: object) => Promise<void>>();
 const originalHome = process.env.HOME;
 const tree = '- [4] AXButton "Go" [id=go actions=[press]]\n- [5] AXTextField "Café" (Search) [actions=[press]]';
@@ -122,9 +125,17 @@ before(async () => {
 if [ "$1" = status ]; then
   echo 'Cua Driver daemon is running'
   echo '  socket: ${path}'
+elif [ "$1" = call ] && [ "$2" = --help ]; then
+  if [ -f '${dir}/modern' ]; then echo 'Options: --screenshot-out-file <path> --socket <string> --text'; else echo 'Options: --raw --compact'; fi
+elif [ "$1" = call ] && [ "$2" = get_config ]; then
+  if [ -f '${dir}/modern' ]; then echo '{"get_window_state":{"include_screenshot":true}}'; else echo '{}'; fi
 else
   echo "$@" >> '${dir}/calls'
-  echo '{"fallback":true}'
+  if [ -f '${dir}/modern' ] && [ "$2" = get_window_state ]; then
+    echo '{"pid":100,"window_id":200,"snapshot_id":"s00000abc","tree_markdown":"- [4] AXButton (Go) [actions=[press]]","screenshot_png_b64":"AA==","screenshot_width":1}'
+  else
+    echo '{"fallback":true}'
+  fi
 fi
 `, { mode: 0o700 });
 	await writeFile(join(dir, "calls"), "");
@@ -135,7 +146,7 @@ fi
 		registerCommand(name: string, command: { handler: (args: string, ctx: object) => Promise<void> }) {
 			commands.set(name, command.handler);
 		},
-		on() {},
+		on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 	} as unknown as ExtensionAPI);
 });
 
@@ -873,6 +884,162 @@ test("a lost run_steps reply is never resent and blocks further input until a re
 
 
 
+function textOf(result: CuaResult): string {
+	return result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
+}
+const sid = (n: number) => `s${n.toString(16).padStart(8, "0")}`;
+
+test("Slack replay: an absent Space flag is checked with list_windows, and the settled read flags the unchanged title", async () => {
+	const reads: object[] = [slack.firstRead, slack.onRead("s00000562", 1797601647686570), slack.noChange("s00000563", "s00000562", 1797601647686570, "on")];
+	replies.get_window_state = () => reads.shift();
+	replies.click = () => slack.pressReply;
+	replies.list_windows = () => ({ windows: [slack.listedWindow] });
+	const first = await execute("cua_get_window_state", { ...target, query: "Alex" });
+	assert.match(textOf(first), /on_current_space=false/);
+	await execute("cua_click", { ...target, element_index: 118, snapshot_id: "s0000055f" });
+	assert.equal(lastRequest()?.args.element_token, "s0000055f:118");
+	assert.match(String((await execute("cua_click", { ...target, element_index: 118 })).details.error), /previous click on pid 100 was not verified/);
+	const unsettled = await execute("cua_get_window_state", { ...target, since: "latest" });
+	assert.equal(requests.at(-2)?.args.since, undefined);
+	assert.match(textOf(unsettled), /not reconciled yet \(off-Space read 1 of 4\)/);
+	await new Promise((resolve) => setTimeout(resolve, 260));
+	const settled = await execute("cua_get_window_state", { ...target, since: "latest" });
+	assert.equal(requests.at(-2)?.args.since, "s00000562");
+	assert.match(textOf(settled), /reconciled by two matching off-Space reads[^\n]*does not prove the click worked/);
+	assert.match(textOf(settled), /Window title is unchanged \("Build Team \(DM\)[^"]*"\) after pressing AXRow "Alex Doe \(active\)"[^\n]*do not press the row again/);
+	assert.deepEqual(requests.map((r) => r.name), ["get_window_state", "click", "get_window_state", "list_windows", "get_window_state", "list_windows"]);
+	assert.equal((await execute("cua_click", { ...target, element_index: 102 })).isError, false);
+});
+
+test("off-Space: a 0.76.7 no_change reply (tree_diff only) settles the input, but not against the pre-input read", async () => {
+	const reads: object[] = [slack.offRead("s00000563", 1), slack.noChange("s00000564", "s00000563", 1, "off"), slack.noChange("s00000565", "s00000564", 1, "off")];
+	replies.get_window_state = () => reads.shift();
+	replies.click = () => slack.pressReply;
+	await execute("cua_get_window_state", { ...target, query: "Alex" });
+	await execute("cua_click", { ...target, element_index: 113 });
+	await new Promise((resolve) => setTimeout(resolve, 260));
+	const early = await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
+	assert.equal(lastRequest()?.args.since, "s00000563");
+	assert.match(textOf(early), /not reconciled yet \(off-Space read 1 of 4\)/);
+	assert.match(String((await execute("cua_click", { ...target, element_index: 113 })).details.error), /another Space/);
+	const settled = await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
+	assert.equal(lastRequest()?.args.since, "s00000564");
+	assert.match(textOf(settled), /reconciled by two matching off-Space reads/);
+	await execute("cua_click", { ...target, element_index: 113 });
+	assert.equal(lastRequest()?.args.element_token, "s00000565:113");
+	assert.equal(requests.filter((r) => r.name === "click").length, 2);
+});
+
+test("off-Space reads that never settle stop with guidance, never fail open, and an on-Space read ends the block", async () => {
+	const off = (i: number) => {
+		const read = slack.offRead(sid(0x600 + i), i);
+		return i % 2 ? { ...read, tree_markdown: read.tree_markdown.replace("(active)", "(away)") } : read;
+	};
+	const reads: object[] = [off(0), off(1), off(2), off(3), off(4), slack.onRead(sid(0x605), 5)];
+	replies.get_window_state = () => reads.shift();
+	replies.click = () => slack.pressReply;
+	await execute("cua_get_window_state", { ...target, query: "Alex" });
+	await execute("cua_click", { ...target, element_index: 113 });
+	await new Promise((resolve) => setTimeout(resolve, 260));
+	let last: CuaResult | undefined;
+	for (let i = 0; i < 4; i++) last = await execute("cua_get_window_state", { ...target, query: "Alex" });
+	assert.match(textOf(last!), /Stop: 4 reads of this off-Space window/);
+	const stopped = String((await execute("cua_click", { ...target, element_index: 113 })).details.error);
+	assert.match(stopped, /Stop: 4 reads[\s\S]*Ask the user to bring the window forward[\s\S]*Do not route around this with the cua-driver CLI/);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal((await execute("cua_click", { ...target, element_index: 113 })).isError, true);
+	assert.match(textOf(await execute("cua_get_window_state", { ...target, query: "Alex" })), /reconciled by an on-Space read/);
+	assert.equal((await execute("cua_click", { ...target, element_index: 102 })).isError, false);
+	assert.equal(requests.filter((r) => r.name === "click").length, 2);
+});
+
+test("since:latest is pinned to the extension's snapshot; a diff against another session's read keeps no indices", async () => {
+	const reads: object[] = [slack.offRead("s00000563", 1), slack.noChange("s0000056f", "s0000056e", 1, "off")];
+	replies.get_window_state = () => reads.shift();
+	await execute("cua_get_window_state", { ...target, query: "Alex" });
+	const read = await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
+	assert.equal(lastRequest()?.args.since, "s00000563");
+	assert.match(textOf(read), /against s0000056e, not the rows you last saw \(s00000563\)/);
+	assert.match(String((await execute("cua_click", { ...target, element_index: 113 })).details.error), /Index 113 is not in live snapshot s0000056f/);
+});
+
+test("a run_steps observation that is a 0.76.7 no_change reply is remembered, not reported missing", async () => {
+	const reads: object[] = [slack.onRead("s00000563", 1)];
+	replies.get_window_state = () => reads.shift();
+	await execute("cua_get_window_state", target);
+	replies.run_steps = () => ({ ok: true, steps: [{ ok: true }], observation: { ok: true, state: slack.noChange("s00000570", "s00000563", 1, "on") } });
+	const result = await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { element_index: 102 } }] });
+	assert.doesNotMatch(textOf(result), /No observation was returned/);
+	assert.match(textOf(result), /no change since s00000563/);
+	assert.deepEqual(requests.at(-1)?.args.observe, { include_screenshot: false });
+	await execute("cua_click", { ...target, element_index: 106 });
+	assert.equal(lastRequest()?.args.element_token, "s00000570:106");
+});
+
+test("suspected_noop and partial typing block the next input with their own guidance", async () => {
+	replies.click = () => ({ effect: "suspected_noop", escalation: { reason: "suspected_noop", target: "foreground" }, route: "accessibility" });
+	await execute("cua_click", { ...target, element_index: 4 });
+	assert.match(String((await execute("cua_click", { ...target, element_index: 4 })).details.error), /suspected_noop\)\. Do not repeat it/);
+	assert.equal(requests.filter((r) => r.name === "click").length, 1);
+	await execute("cua_get_window_state", target);
+	replies.type_text = () => ({ code: "type_text_incomplete", delivered_chars: 259, effect: "partial", requested_chars: 260, retry_from_character: 259, retryable: true });
+	await execute("cua_type_text", { ...target, element_index: 5, text: "x".repeat(260) });
+	assert.match(String((await execute("cua_type_text", { ...target, element_index: 5, text: "x" })).details.error), /259 of 260 characters typed \(resume at character 259\)[^\n]*never resend the whole text/);
+});
+
+test("a composer gets one send until a later read shows it changed; Shift+Return is not a send", async () => {
+	const composer = (value?: string) => `- [339] AXTextArea${value === undefined ? "" : ` = "${value}"`} (Message to Alex Doe) [actions=[press]]\n- [350] AXButton (Send now) [actions=[press]]`;
+	currentTree = composer();
+	await execute("cua_get_window_state", target);
+	await execute("cua_type_text", { ...target, element_index: 339, text: "Hey Alex" });
+	currentTree = composer("Hey Alex");
+	await execute("cua_get_window_state", target);
+	const send = { ...target, element_index: 339, key: "return" };
+	assert.equal((await execute("cua_press_key", send)).isError, false);
+	assert.match(String((await execute("cua_press_key", send)).details.error), /already made\. Read the window first/);
+	await execute("cua_get_window_state", target);
+	assert.match(String((await execute("cua_press_key", send)).details.error), /still holds the text that was sent/);
+	assert.match(String((await execute("cua_click", { ...target, element_index: 350 })).details.error), /still holds the text/);
+	assert.equal((await execute("cua_press_key", { ...send, modifiers: ["shift"] })).isError, false);
+	assert.equal(requests.filter((r) => r.name === "press_key").length, 2);
+	const twice = await execute("cua_run_steps", { ...target, steps: [{ tool: "press_key", args: { key: "return" } }, { tool: "press_key", args: { key: "return" } }] });
+	assert.match(String(twice.details.error), /more than one step that can send/);
+	currentTree = composer();
+	await execute("cua_get_window_state", target);
+	assert.equal((await execute("cua_press_key", send)).isError, false);
+});
+
+test("bash calls to the raw cua-driver CLI are refused, except read-only diagnostics", async () => {
+	const [handler] = handlers.get("tool_call")!;
+	const bash = (command: string) => handler({ type: "tool_call", toolCallId: "t", toolName: "bash", input: { command } }, {});
+	assert.equal((await bash(`cua-driver call click '{"element_token":"s00000571:113","session":"slackcli"}'`))?.block, true);
+	assert.equal((await bash(`python3 - <<'EOF'\nsubprocess.run(["cua-driver","call",tool,json.dumps(args)])\nEOF`))?.block, true);
+	assert.equal((await bash(`cua-driver call get_window_state '{"pid":1,"window_id":2}' > /tmp/x.json`))?.block, true);
+	assert.equal(await bash(`cua-driver call list_windows '{"pid":10803}'`), undefined);
+	assert.equal(await bash("cua-driver status && cua-driver describe click"), undefined);
+	assert.equal(await bash("npm test"), undefined);
+	assert.equal(await bash("cua-driver call --help"), undefined);
+	assert.equal(await handler({ type: "tool_call", toolCallId: "t", toolName: "read", input: { path: "x" } }, {}), undefined);
+});
+
+test("the package skill is pi-cua-driver, and session start warns about cua-driver's own skill", async () => {
+	const own = await readFile(join(process.cwd(), "skills", "pi-cua-driver", "SKILL.md"), "utf8");
+	assert.match(own, /^---\nname: pi-cua-driver\n/);
+	const shadow = join(dir, ".agents", "skills", "cua-driver");
+	await mkdir(shadow, { recursive: true });
+	await writeFile(join(shadow, "SKILL.md"), "---\nname: cua-driver\ndescription: Drive a native GUI app via the cua-driver CLI (default) or MCP server.\n---\n");
+	const notes: string[] = [];
+	try {
+		for (const handler of handlers.get("session_start")!) {
+			await handler({ type: "session_start", reason: "startup" }, { hasUI: true, cwd: dir, ui: { notify: (message: string) => notes.push(message) } });
+		}
+	} finally {
+		await rm(join(dir, ".agents"), { recursive: true, force: true });
+	}
+	assert.ok(notes.some((note) => /\.agents\/skills\/cua-driver\/SKILL\.md is cua-driver's own skill.*\/skill:pi-cua-driver/.test(note)), notes.join("\n"));
+});
+
+
 // Keep last: it closes the mock daemon for the rest of the file.
 test("CLI fallback sends an explicit object if the socket is unavailable", async () => {
 	closeDaemonConnection();
@@ -881,4 +1048,15 @@ test("CLI fallback sends an explicit object if the socket is unavailable", async
 	const result = await callTool("get_screen_size", {});
 	assert.equal(result.details.fallback, true);
 	assert.equal(await readFile(join(dir, "calls"), "utf8"), "call get_screen_size {} --compact\n");
+});
+
+test("CLI fallback on 0.76.7 drops the flags it rejects and keeps AX reads screenshot-free", async () => {
+	await writeFile(join(dir, "modern"), "");
+	resetCliProbes();
+	await writeFile(join(dir, "calls"), "");
+	const result = await execute("cua_get_accessibility_tree", target);
+	assert.equal(await readFile(join(dir, "calls"), "utf8"), `call get_window_state {"pid":100,"window_id":200,"capture_mode":"ax","include_screenshot":false}\n`);
+	assert.deepEqual(result.content.map(({ type }) => type), ["text"]);
+	assert.equal(result.details.screenshot_png_b64, undefined);
+	assert.match(textOf(result), /\[4\] AXButton \(Go\)/);
 });

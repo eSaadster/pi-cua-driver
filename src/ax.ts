@@ -27,8 +27,10 @@ export function parseAX(tree: string): AXNode[] {
 		const [, indent, index, role, tail] = match;
 		const title = /^\s*"((?:[^"\\]|\\.)*)"/.exec(tail);
 		const rest = tail.slice(title?.[0].length ?? 0);
-		const label = /^\s*\((.*?)\)(?=\s*(?:=|\[|$))/.exec(rest)?.[1];
 		const value = /(?:^|\s)=\s*"((?:[^"\\]|\\.)*)"/.exec(rest);
+		const label = /^\s*\((.*?)\)(?=\s*(?:=|\[|$))/.exec(rest)?.[1] ??
+			(value?.index === 0 || /^\s*$/.test(rest.slice(0, value?.index ?? 0)) && value
+				? /^\s*\((.*?)\)(?=\s*(?:\[|$))/.exec(rest.slice(value.index + value[0].length))?.[1] : undefined);
 		// States and attributes live only in the trailing [...] block, never in a label or value.
 		const block = /\[((?:[^[\]"]|"(?:[^"\\]|\\.)*"|\[[^\]]*\])*)\]\s*$/.exec(rest.slice(value ? value.index + value[0].length : 0));
 		const metadata = block ? ` ${block[1]}` : "";

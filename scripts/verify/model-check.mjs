@@ -3,18 +3,24 @@
 // explored; each step is compared with an independent reference model.
 //
 //   R1 No blind repeat: an input after an unverified input is allowed iff a
-//      confirming read happened in between (on-Space read; or off-Space: two
-//      identical reads, the last >= 250 ms after the input).
+//      confirming read happened in between: a read that is not off-Space
+//      (cua-driver 0.76 omits on_current_space on the current Space), or two
+//      off-Space reads after the input with the same structure (indices
+//      ignored), the last >= 250 ms after the input. A 0.76.7 "no change"
+//      reply (tree_diff only) has the structure of its baseline. After 4
+//      unsettled off-Space reads the refusal says Stop; time alone never
+//      lifts it, and the Space flag of an old read never sticks.
 //   R2 No silent remap: an index maps to a token only for the live snapshot,
 //      only if that read returned the index, and only if a caller-named
 //      snapshot_id is the live one.
 //   R3 Diff reads keep unchanged rows, drop removed rows, and keep only named
-//      rows after a reindex.
+//      rows after a reindex. A diff against a baseline that is not the live
+//      snapshot keeps no unnamed rows.
 //   R4 Context compaction keeps exactly the newest tree live, at most one
 //      labelled evidence tree (only after a recovery read), names every
 //      superseded snapshot, and is idempotent.
 //
-// Usage: npm run build && node scripts/verify/model-check.mjs [depth]
+// Usage: npm run build && node scripts/verify/model-check.mjs [depth] [deep R1 depth]
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -32,9 +38,12 @@ Date.now = () => now;
 const trees = ["A", "B"];
 const indexSets = [[1, 2], [2, 3]];
 const events = [
-	...trees.flatMap((tree) => indexSets.flatMap((indices) => [true, false].map((onSpace) => ({ kind: "read", tree, indices, onSpace })))),
+	...trees.flatMap((tree) => indexSets.flatMap((indices) => ["off", "absent"].map((space) => ({ kind: "read", tree, indices, space })))),
+	{ kind: "read", tree: "A", indices: [1, 2], space: "on" },
 	{ kind: "diff", add: 3, remove: 1, reindex: false },
 	{ kind: "diff", add: 4, remove: undefined, reindex: true },
+	{ kind: "nochange", foreign: false },
+	{ kind: "nochange", foreign: true },
 	{ kind: "tick" },
 	{ kind: "input", verified: true },
 	{ kind: "input", verified: false },
@@ -44,37 +53,62 @@ const events = [
 
 let states = 0;
 function freshModel() {
-	return { pending: undefined, offSpace: false, live: undefined, liveIndices: new Set(), seq: 0, superseded: [] };
+	return { pending: undefined, offSpace: false, live: undefined, liveIndices: new Set(), liveSig: undefined, seq: 0, superseded: [] };
+}
+
+function reconcile(model, offSpace, sig) {
+	model.offSpace = offSpace;
+	const p = model.pending;
+	if (!p) return;
+	if (!offSpace) model.pending = undefined;
+	else if (now - p.at >= 250 && p.lastSig === sig) model.pending = undefined;
+	else {
+		p.lastSig = sig;
+		p.reads++;
+		if (p.reads >= windows.maxOffSpaceReads) p.stopped = true;
+	}
+}
+
+function nextId(model) {
+	return `s${(++model.seq).toString(16).padStart(8, "0")}`;
 }
 
 function apply(model, event) {
 	switch (event.kind) {
 		case "tick": now += 300; return;
 		case "read": {
-			const id = `s${(++model.seq).toString(16).padStart(8, "0")}`;
+			const id = nextId(model);
+			const offSpace = event.space === "off";
 			const details = { snapshot_id: id, tree_markdown: event.indices.map((i) => `- [${i}] AXButton "${event.tree}${i}"`).join("\n"),
-				on_current_space: event.onSpace, ...(!event.onSpace && { off_space_staleness: "other Space" }) };
+				...(event.space === "on" && { on_current_space: true }), ...(offSpace && { on_current_space: false, off_space_staleness: "other Space" }) };
 			windows.recordRead(pid, win, { content: [], details }, {});
 			// Reference model.
 			if (model.live) model.superseded.push(model.live);
 			model.live = id;
 			model.liveIndices = new Set(event.indices);
-			model.offSpace = !event.onSpace;
-			const p = model.pending;
-			if (p) {
-				if (!p.offSpace && event.onSpace) model.pending = undefined;
-				else {
-					p.offSpace = true;
-					const stable = p.reads > 0 && details.tree_markdown === p.lastTree;
-					if (stable && now - p.at >= 250) model.pending = undefined;
-					else { p.reads++; p.lastTree = details.tree_markdown; }
-				}
+			model.liveSig = event.indices.map((i) => event.tree + i).join();
+			reconcile(model, offSpace, model.liveSig);
+			return;
+		}
+		case "nochange": {
+			if (!model.live) return;
+			const id = nextId(model);
+			const since = event.foreign ? "s0000ffff" : model.live;
+			const details = { snapshot_id: id, since, since_status: "no_change", tree_diff: `no change since ${since}. Rows and indices are as before.`,
+				...(model.offSpace && { on_current_space: false, off_space_staleness: "other Space" }) };
+			windows.recordRead(pid, win, { content: [], details }, { since: true });
+			model.superseded.push(model.live);
+			model.live = id;
+			if (event.foreign) {
+				model.liveIndices = new Set();
+				model.liveSig = `unknown:${id}`;
 			}
+			reconcile(model, model.offSpace, model.liveSig);
 			return;
 		}
 		case "diff": {
 			if (!model.live) return;
-			const id = `s${(++model.seq).toString(16).padStart(8, "0")}`;
+			const id = nextId(model);
 			const lines = [`+ [${event.add}] AXButton "New${event.add}"`];
 			if (event.remove !== undefined) lines.push(`- [${event.remove}] AXButton "Old"`);
 			if (event.reindex) lines.unshift("reindexed: rows shifted");
@@ -87,29 +121,19 @@ function apply(model, event) {
 			if (event.remove !== undefined) next.delete(event.remove);
 			next.add(event.add);
 			model.liveIndices = next;
-			const p = model.pending;
-			if (p) {
-				// A diff is a read: same rule, its text is the tree.
-				if (!p.offSpace && !model.offSpace) model.pending = undefined;
-				else {
-					p.offSpace = true;
-					const stable = p.reads > 0 && details.tree_markdown === p.lastTree;
-					if (stable && now - p.at >= 250) model.pending = undefined;
-					else { p.reads++; p.lastTree = details.tree_markdown; }
-				}
-			}
+			model.liveSig = `changed:${id}`;
+			reconcile(model, model.offSpace, model.liveSig);
 			return;
 		}
 		case "input": {
 			const blocked = windows.reconcileBlock(pid);
-			// R1: blocked exactly when the reference model has an unreconciled input.
 			assert.equal(!!blocked, !!model.pending, `R1 gate mismatch: impl ${!!blocked}, model ${!!model.pending}`);
+			if (blocked) assert.equal(/Stop:/.test(blocked), model.pending.stopped, "R1 stop guidance mismatch");
+			assert.equal(windows.knownOffSpace(pid), model.offSpace, "R1 off-Space tracking mismatch");
 			if (blocked) return;
 			if (!event.verified) {
-				const offSpace = windows.knownOffSpace(pid);
-				assert.equal(offSpace, model.offSpace, "R1 off-Space tracking mismatch");
-				windows.markUnverified(pid, "type_text", offSpace);
-				model.pending = { at: now, offSpace, reads: 0, lastTree: undefined };
+				windows.markUnverified(pid, "type_text", model.offSpace);
+				model.pending = { at: now, lastSig: undefined, reads: 0, stopped: false };
 			}
 			return;
 		}
@@ -132,15 +156,26 @@ function apply(model, event) {
 	}
 }
 
-function explore(prefix) {
+function explore(prefix, alphabet = events, depth = DEPTH) {
 	windows.clearSnapshots();
 	now = 1_000;
 	const model = freshModel();
 	for (const event of prefix) apply(model, event);
 	states++;
-	if (prefix.length === DEPTH) return;
-	for (const event of events) explore([...prefix, event]);
+	if (prefix.length === depth) return;
+	for (const event of alphabet) explore([...prefix, event], alphabet, depth);
 }
+
+const deep = [
+	{ kind: "read", tree: "A", indices: [1, 2], space: "off" },
+	{ kind: "read", tree: "B", indices: [1, 2], space: "off" },
+	{ kind: "read", tree: "A", indices: [2, 3], space: "absent" },
+	{ kind: "nochange", foreign: false },
+	{ kind: "tick" },
+	{ kind: "input", verified: false },
+	{ kind: "input", verified: true },
+];
+const DEEP = Number(process.argv[3] ?? 7);
 
 const started = performance.now();
 try {
@@ -150,6 +185,15 @@ try {
 	process.exit(1);
 }
 const r123 = { sequences: states, depth: DEPTH, events: events.length, ms: Math.round(performance.now() - started) };
+states = 0;
+const deepStarted = performance.now();
+try {
+	explore([], deep, DEEP);
+} catch (error) {
+	console.error("Counterexample found (R1 deep):", error.message);
+	process.exit(1);
+}
+const r1Deep = { sequences: states, depth: DEEP, events: deep.length, ms: Math.round(performance.now() - deepStarted) };
 
 // ---------------------------------------------------------------- R4
 const kinds = ["read", "queried", "recovery", "noise"];
@@ -193,4 +237,4 @@ try {
 	console.error("Counterexample found:", error.message);
 	process.exit(1);
 }
-console.log(JSON.stringify({ R1_R2_R3: r123, R4: { message_sequences: contexts, max_length: 6 }, result: "no counterexample" }));
+console.log(JSON.stringify({ R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, result: "no counterexample" }));

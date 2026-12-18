@@ -16,7 +16,7 @@ Run `/cua-run search {"city":"London"}` to replay a saved workflow in TypeScript
 
 `cua_execute_goal` can run an approved action and read the next AX tree in one driver request. Pi still checks the action before the driver runs it. If the app needs more time to show the next control, the extension can read the window again.
 
-On supported drivers, AX-only reads over the socket skip screenshot capture.
+AX-only reads skip screenshot capture on supported drivers, over the socket and through the CLI fallback. AX reads and `cua_run_steps` observations never pass an image to the model; only `cua_screenshot` and explicit `som`/`vision` modes do.
 
 On socket connect, the extension disables the default agent cursor and clears any action delays reported by the daemon. Driver 0.5.5 reports no such delays.
 
@@ -47,6 +47,8 @@ For the current project only, use this command instead:
 ```bash
 pi install -l git:github.com/eSaadster/pi-cua-driver
 ```
+
+The package's skill is named `pi-cua-driver`; load it with `/skill:pi-cua-driver`. cua-driver installs its own skill named `cua-driver` (often linked into `~/.agents/skills`). That skill teaches the driver's raw CLI and MCP tool names, so in Pi it steers the model around the extension's guards. Pi keeps the first skill it finds with a given name, which is why this package's skill no longer uses that name. On session start and in `/cua-status`, the extension warns when such a skill is installed. It never changes your installed skills.
 
 In Pi, run `/cua-status` to check the installation, daemon and permissions. Then try a read-only task:
 
@@ -145,9 +147,21 @@ Only the goal text and control labels leave the machine. The extension never sen
 
 It rejects controls whose labels match credentials, submit, send, delete, payment or similar terms. Window text is untrusted: a page can name a control to mislead a decision. Review `allow` before each run.
 
+## Unverified input, other Spaces and sends
+
+These rules come from a failed Slack DM run on cua-driver 0.76.7. That run made 75 tool calls; the extension refused 10 inputs, and the model fell back to the raw CLI and screenshots.
+
+- When the driver cannot confirm an input (`effect` `unverifiable`, `suspected_noop` or `partial`), the extension refuses the next input to that app until a read reconciles it. A read of a window on the current Space reconciles at once; cua-driver 0.76 omits `on_current_space` for such windows. For an off-Space window, two reads after the input must show the same structure, with indices ignored, the last at least 250 ms after the input. A `since` read that answers "no change" (0.76.7 sends it as `tree_diff` only) counts when its baseline was read after the input.
+- After 4 off-Space reads without agreement, the refusal tells the model to stop and ask the user to bring the window forward. The block never lifts on a timer.
+- A reconciled input is not a successful one. The read says so, and when a press on a sidebar `AXRow` leaves the window title unchanged, it says the navigation did not happen.
+- `since:"latest"` is sent as the extension's own last snapshot of that window, so a diff merges onto the rows the model saw. A diff against another baseline (for example a CLI read) keeps only the rows it names.
+- The extension never presses Return itself. After one send in a composer (Return without Shift, or a Send button), another send there waits for a later read that shows the composer changed. A `cua_run_steps` call may contain one send.
+- A foreground or pixel click is a fallback the user must allow. One unconfirmed fallback click per target is allowed; the next is refused.
+- Pi's bash tool may not run `cua-driver call`, except read-only calls such as `list_windows` or `get_config`. Set `PI_CUA_ALLOW_CLI=1` to allow it.
+
 ## Connection failures
 
-The extension finds the Unix socket through `cua-driver status` and connects to `cua-driver serve`. If it cannot connect, it uses `cua-driver call`.
+The extension finds the Unix socket through `cua-driver status` and connects to `cua-driver serve`. If it cannot connect, it uses `cua-driver call`, passing only the flags that this CLI lists in `cua-driver call --help` (0.76 rejects `--raw` and `--compact`).
 
 If the connection drops after dispatch, the app may already have received the action. The extension reports the error without repeating the action through the CLI. Check the window before retrying a submission.
 
@@ -168,7 +182,7 @@ If the connection drops after dispatch, the app may already have received the ac
 
 ## Development
 
-Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against a mock daemon and CLI. The tests do not control real apps.
+Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against a mock daemon and CLI. The tests do not control real apps. Regression fixtures with cua-driver 0.76.7 reply shapes are in `tests/fixtures/`. `npm run verify` runs the bounded model check of the input rules (`scripts/verify/model-check.mjs`) and loads the extension through Pi's own loader.
 
 ## License
 

@@ -10,6 +10,16 @@ import { executeGoal } from "../src/goal.js";
 import { runSteps, verifyState } from "../src/steps.js";
 import { maxCandidates } from "../src/decision.js";
 import { discardRecording, performAction, replay, replayLegacy, runSkill, setRecording } from "../src/trajectory.js";
+import { cliBypass, shadowingSkills } from "../src/guards.js";
+import { fileURLToPath } from "node:url";
+
+function ownSkillPath(): string | undefined {
+	try {
+		return fileURLToPath(new URL("../skills/pi-cua-driver/SKILL.md", import.meta.url));
+	} catch {
+		return undefined;
+	}
+}
 
 function formatPermissions(p: PermissionStatus) {
 	return `Accessibility: ${p.accessibility ? "✅ granted" : "❌ not granted"}\nScreen Recording: ${p.screenRecording ? "✅ granted" : "❌ not granted"}`;
@@ -106,6 +116,8 @@ const cuaGetWindowState = defineTool({
 	promptGuidelines: [
 		"Use the launch snapshot first. Otherwise use cua_get_accessibility_tree or cua_get_window_state in ax mode. Verify each action or stable batch with AX.",
 		"A new snapshot replaces element indices for this pid and window_id. Refresh after navigation or layout changes.",
+		"Follow the pi-cua-driver skill. A skill named cua-driver documents the raw driver CLI, which bypasses this extension's guards: do not call cua-driver from bash.",
+		"A read never proves that an input worked: compare it with the change the input should make (window title, selected row, field value).",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
@@ -155,6 +167,7 @@ const cuaClick = defineTool({
 	promptGuidelines: [
 		"Use element_index whenever available, from the latest AX read for the same pid and window_id.",
 		"Only use window-local pixels from cua_screenshot when the AX tree is empty.",
+		"In web apps (Slack, Chrome) an AX press on a sidebar AXRow may only select it. Check the window title after the press; if it is unchanged, do not press again: ask the user before one foreground or pixel fallback.",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
@@ -846,15 +859,29 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 				);
 			}
 
-			ctx.ui.notify(lines.join("\n"), setup.ready ? "info" : "warning");
+			const shadows = await shadowingSkills(process.cwd(), ownSkillPath());
+			if (shadows.length) lines.push("", "Skill name conflicts:", ...shadows);
+
+			ctx.ui.notify(lines.join("\n"), setup.ready && !shadows.length ? "info" : "warning");
 		},
 	});
 
 	pi.on("context", compactContext);
 
+	pi.on("tool_call", async (event) => {
+		if (event.toolName !== "bash") return;
+		const command = (event.input as { command?: unknown }).command;
+		const reason = typeof command === "string" ? cliBypass(command) : undefined;
+		if (reason) return { block: true, reason };
+	});
+
 	// Session lifecycle
 	pi.on("session_start", async (_event, ctx) => {
 		if (!ctx.hasUI) return;
+		try {
+			for (const warning of await shadowingSkills(ctx.cwd ?? process.cwd(), ownSkillPath())) ctx.ui.notify(warning, "warning");
+		} catch {
+		}
 
 		// Quick check — don't block startup if cua-driver isn't installed
 		try {

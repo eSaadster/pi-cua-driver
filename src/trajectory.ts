@@ -4,10 +4,11 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Type, type Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
-import { parseAX, type AXNode, type Selector } from "./ax.js";
+import type { AXNode, Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import { callTool, type CuaResult } from "./client.js";
-import { isUnverified, knownOffSpace, markUnverified, reconcileBlock, resolveToken, scanWindow, recordedSelector, rememberSnapshot, snapshotToken, windowsFor } from "./windows.js";
+import { isUnverified, knownOffSpace, markUnverified, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, snapshotToken, windowsFor } from "./windows.js";
+import { fallbackBlock, noteFallback, noteInput, sendBlock } from "./guards.js";
 import { goalObservation, type GoalObservation } from "./goal-observation.js";
 import { maxCandidates, pickDecision } from "./decision.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, selectorOf, shortlist, supportedFor } from "./decision-targets.js";
@@ -140,21 +141,37 @@ async function fusedAction(goal: GoalObservation, token: string, options: { sign
 		return actionError(steps?.[0]?.message || "Driver did not confirm the fused action.");
 	}
 	const state = observation?.state;
-	if (observation?.ok && state?.pid === pid && state.window_id === window_id && typeof state.tree_markdown === "string") {
-		const nodes = parseAX(state.tree_markdown);
-		rememberSnapshot(pid, window_id, { details: state, content: [] }, nodes);
-		goal.nodes = nodes;
+	if (observation?.ok && state?.pid === pid && state.window_id === window_id) {
+		goal.nodes = recordRead(pid, window_id, { details: state, content: [] }, {}).nodes;
 	}
 	const details = { completed: 1 };
 	return { content: [{ type: "text", text: "Driver completed one action." }], details, structuredContent: details };
 }
 
-async function dispatch(name: string, wire: Args, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
-	const result = await callTool(name, wire, options);
-	if (mutatingTools.has(name) && typeof wire.pid === "number" && !result.isError && isUnverified(result.details)) {
-		markUnverified(wire.pid, name, result.details.on_current_space === false || knownOffSpace(wire.pid));
+async function dispatch(name: string, wire: Args, options: { signal?: AbortSignal; timeout?: number }, args: Args = wire): Promise<CuaResult> {
+	const mutating = mutatingTools.has(name) && typeof wire.pid === "number";
+	const target = { windowId: typeof wire.window_id === "number" ? wire.window_id : undefined, index: typeof args.element_index === "number" ? args.element_index : undefined };
+	let result: CuaResult;
+	try {
+		result = await callTool(name, wire, options);
+	} catch (error) {
+		options.signal?.throwIfAborted();
+		if (mutating) markUnverified(wire.pid as number, name, knownOffSpace(wire.pid as number), { ...target, reason: "lost" });
+		throw error;
+	}
+	if (mutating && !result.isError) {
+		noteInput(name, args);
+		noteFallback(name, args, result.details);
+		if (isUnverified(result.details)) {
+			markUnverified(wire.pid as number, name, result.details.on_current_space === false || knownOffSpace(wire.pid as number), { ...target, details: result.details });
+		}
 	}
 	return result;
+}
+
+export function inputBlock(name: string, args: Args): string | undefined {
+	if (!mutatingTools.has(name)) return;
+	return reconcileBlock(args.pid) ?? sendBlock(name, args) ?? fallbackBlock(name, args);
 }
 
 export async function performAction(name: string, args: Args, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
@@ -166,10 +183,8 @@ export async function performAction(name: string, args: Args, options: { signal?
 	} catch (error) {
 		return actionError(error instanceof Error ? error.message : String(error));
 	}
-	if (mutatingTools.has(name)) {
-		const blocked = reconcileBlock(args.pid);
-		if (blocked) return actionError(blocked);
-	}
+	const blocked = inputBlock(name, args);
+	if (blocked) return actionError(blocked);
 	if (!active) {
 		const goal = goalObservation.getStore();
 		if (goal && actionMatches(goal, name, args)) {
@@ -177,7 +192,7 @@ export async function performAction(name: string, args: Args, options: { signal?
 			if (token !== goal.token) return actionError("AX snapshot changed before the approved goal action.");
 			if (token) return fusedAction(goal, token, options);
 		}
-		return dispatch(name, wire, options);
+		return dispatch(name, wire, options, args);
 	}
 	// An unsupported action must not turn a partial workflow into a reusable skill.
 	if (!active.error) {
@@ -188,7 +203,7 @@ export async function performAction(name: string, args: Args, options: { signal?
 		}
 	}
 	try {
-		const result = await dispatch(name, wire, options);
+		const result = await dispatch(name, wire, options, args);
 		checkResult(result);
 		return result;
 	} catch (error) {
@@ -346,15 +361,13 @@ export async function replay(path: string, params: Record<string, string>, delay
 				throw new Error("Cannot safely route a focused keyboard action across multiple windows.");
 			}
 			const name = step.tool === "cua_type_text_chars" ? "type_text" : step.tool.slice(4);
-			if (mutatingTools.has(name)) {
-				const blocked = reconcileBlock(pid);
-				if (blocked) throw new Error(blocked);
-			}
+			const blocked = inputBlock(name, args);
+			if (blocked) throw new Error(blocked);
 			// Modern drivers reject a raw element_index: send the fresh snapshot's token.
 			const { wire } = wireArgs(args);
 			// Only send a delay the recording actually captured. Forcing 0 here made
 			// synthesized keystrokes fire in one burst and get dropped by terminals.
-			checkResult(await dispatch(name, wire, { signal }));
+			checkResult(await dispatch(name, wire, { signal }, args));
 		} catch (error) {
 			signal?.throwIfAborted();
 			throw new Error(`Replay stopped at step ${i + 1} (${step.tool}): ${error instanceof Error ? error.message : error}`);

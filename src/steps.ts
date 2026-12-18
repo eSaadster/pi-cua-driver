@@ -1,8 +1,8 @@
-import { compactAX } from "./ax.js";
-import { axResult } from "./ax.js";
+import { axResult, compactAX } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
-import { isRecording, mutatingTools, wireArgs } from "./trajectory.js";
-import { isUnverified, knownOffSpace, markUnverified, reconcileBlock, recordRead } from "./windows.js";
+import { noteFallback, noteInput } from "./guards.js";
+import { inputBlock, isRecording, mutatingTools, wireArgs } from "./trajectory.js";
+import { confirmSpace, knownOffSpace, markUnverified, recordRead, unverifiedReason, withNotes } from "./windows.js";
 
 type Args = Record<string, unknown>;
 export interface Step {
@@ -42,20 +42,24 @@ function unsupported(result: CuaResult, tool: string): CuaResult | undefined {
 export async function runSteps(params: RunSteps, signal?: AbortSignal): Promise<CuaResult> {
 	const { pid, window_id, steps, observe, ...rest } = params;
 	if (isRecording()) return error("Stop the recording before cua_run_steps: recorded workflows need one action per call.", { dispatched: false });
-	const blocked = steps.some((step) => mutatingTools.has(step.tool)) ? reconcileBlock(pid) : undefined;
-	if (blocked) return error(blocked, { dispatched: false });
+	const stepArgs: Args[] = steps.map(({ args = {} }) => {
+		const stepPid = args.pid ?? pid;
+		const stepWindow = args.window_id ?? (stepPid === pid ? window_id : undefined);
+		return { ...args, pid: stepPid, ...(stepWindow !== undefined && { window_id: stepWindow }) };
+	});
+	const sends = steps.filter((_, i) => isSend(steps, stepArgs, i));
+	if (sends.length > 1) return error("Blocked: this call has more than one step that can send (Return in a composer or a Send button). Send once, read the result, then decide.", { dispatched: false });
+	for (const [i, step] of steps.entries()) {
+		const blocked = inputBlock(step.tool, stepArgs[i]);
+		if (blocked) return error(steps.length > 1 ? `Step ${i + 1} (${step.tool}): ${blocked}` : blocked, { dispatched: false, failed_step: i + 1 });
+	}
 	let wireSteps: Args[];
 	try {
-		wireSteps = steps.map(({ tool, args = {}, ...checks }) => {
-			const stepPid = args.pid ?? pid;
-			const stepWindow = args.window_id ?? (stepPid === pid ? window_id : undefined);
-			const { wire } = wireArgs({ ...args, pid: stepPid, ...(stepWindow !== undefined && { window_id: stepWindow }) });
-			return { tool, args: wire, ...checks };
-		});
+		wireSteps = steps.map(({ tool, args: _args, ...checks }, i) => ({ tool, args: wireArgs(stepArgs[i]).wire, ...checks }));
 	} catch (err) {
 		return error(err instanceof Error ? err.message : String(err), { dispatched: false });
 	}
-	const observation: Args | undefined = observe === null ? undefined : { include_screenshot: false, ...(observe ?? {}) };
+	const observation: Args | undefined = observe === null ? undefined : { ...(observe ?? {}), include_screenshot: false };
 	let result: CuaResult;
 	try {
 		result = await callTool("run_steps", {
@@ -64,7 +68,7 @@ export async function runSteps(params: RunSteps, signal?: AbortSignal): Promise<
 	} catch (err) {
 		signal?.throwIfAborted();
 		// The request may have run. Never resend it: the next input waits for a read.
-		markUnverified(pid, "run_steps", knownOffSpace(pid));
+		markUnverified(pid, "run_steps", knownOffSpace(pid), { windowId: window_id, reason: "lost" });
 		return error(`The run_steps reply was lost after dispatch (${err instanceof Error ? err.message : err}). Some steps may have run. Read the window before any further input.`);
 	}
 	const missing = unsupported(result, "run_steps");
@@ -74,19 +78,30 @@ export async function runSteps(params: RunSteps, signal?: AbortSignal): Promise<
 	const reported = Array.isArray(details.steps) ? details.steps : [];
 	const okCount = reported.filter((step) => step?.ok === true).length;
 	const failed = reported.find((step) => step?.ok !== true);
-	const unverified = reported.some((step) => isUnverified(step ?? {})) || isUnverified(details);
-	if (unverified) markUnverified(pid, "run_steps", knownOffSpace(pid));
+	for (const [i, step] of reported.entries()) {
+		if (!steps[i] || !mutatingTools.has(steps[i].tool)) continue;
+		noteInput(steps[i].tool, stepArgs[i]);
+		noteFallback(steps[i].tool, stepArgs[i], step ?? {});
+	}
+	const flagged = reported.find((step) => unverifiedReason(step ?? {})) ?? (unverifiedReason(details) ? details : undefined);
+	const unverified = flagged !== undefined;
+	if (flagged) {
+		const at = reported.indexOf(flagged as never);
+		const index = at >= 0 ? stepArgs[at]?.element_index : undefined;
+		markUnverified(pid, "run_steps", knownOffSpace(pid), { windowId: window_id, index: typeof index === "number" ? index : undefined, details: flagged });
+	}
 	const lines = [`run_steps: ${okCount}/${steps.length} steps ok${failed ? `; stopped at step ${reported.indexOf(failed) + 1}: ${failed.message ?? "failed"}` : ""}.`];
 	if (unverified) lines.push("Some steps were sent but not verified. Confirm their effect from the observation or a new read before further input.");
 	const state = details.observation?.state;
 	let out: CuaResult = { content: [], details: { ...details, ok_steps: okCount, failed_step: failed ? reported.indexOf(failed) + 1 : undefined } };
-	if (details.observation?.ok && state && typeof state.tree_markdown === "string") {
+	if (details.observation?.ok && state && (typeof state.tree_markdown === "string" || typeof state.tree_diff === "string")) {
 		const statePid = typeof state.pid === "number" ? state.pid : pid;
 		const stateWindow = typeof state.window_id === "number" ? state.window_id : window_id;
 		const query = typeof observation?.query === "string" ? observation.query : undefined;
 		const read = { content: [], details: state } as CuaResult;
-		const { nodes, diff } = recordRead(statePid, stateWindow, read, { query, role: "observation", since: observation?.since !== null });
-		out = axResult(out, diff ?? compactAX(nodes, query), { pid: statePid, window_id: stateWindow, snapshot_id: state.snapshot_id, ui_tree_revision: state.ui_tree_revision, on_current_space: state.on_current_space, off_space_staleness: state.off_space_staleness, query, ax_role: "observation" });
+		await confirmSpace(statePid, stateWindow, state, signal);
+		const { nodes, diff, notes } = recordRead(statePid, stateWindow, read, { query, role: "observation", since: observation?.since !== null });
+		out = withNotes(axResult(out, diff ?? compactAX(nodes, query), { pid: statePid, window_id: stateWindow, snapshot_id: state.snapshot_id, ui_tree_revision: state.ui_tree_revision, on_current_space: state.on_current_space, off_space_staleness: state.off_space_staleness, query, ax_role: "observation" }), notes);
 	} else if (observation) {
 		lines.push("No observation was returned. Read the window before further input.");
 	}
@@ -94,6 +109,17 @@ export async function runSteps(params: RunSteps, signal?: AbortSignal): Promise<
 	out.content = [{ type: "text", text: [...lines, ...(body?.type === "text" ? [body.text] : [])].join("\n") }];
 	out.isError = !!failed;
 	return out;
+}
+
+const sendKey = /^(?:return|enter|kp_enter|keypad_enter)$/i;
+const sendButton = /^(?:send|send now|send message|post|reply)$/i;
+
+function isSend(steps: Step[], stepArgs: Args[], i: number): boolean {
+	const { tool } = steps[i];
+	const args = stepArgs[i];
+	if (tool === "press_key") return typeof args.key === "string" && sendKey.test(args.key) && !(Array.isArray(args.modifiers) && args.modifiers.some((m) => /^(?:shift|option|alt)$/i.test(String(m))));
+	if (tool === "hotkey") return Array.isArray(args.keys) && args.keys.some((k) => sendKey.test(String(k))) && !args.keys.some((k) => /^(?:shift|option|alt)$/i.test(String(k)));
+	return tool === "click" && typeof args.name === "string" && sendButton.test(args.name.trim());
 }
 
 /** Deterministic predicates the driver checks against one window. "unknown" is never success. */

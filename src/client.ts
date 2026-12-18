@@ -88,14 +88,15 @@ export async function callTool(
 	if (Date.now() >= retryDiscoveryAt) daemonStatus = undefined;
 
 	const cli = await resolveCliPath();
+	const flags = await cliFlags(cli);
+	if (toolName === "get_window_state" && args?.capture_mode === "ax" && !args.screenshot_out_file &&
+		args.include_screenshot === undefined && await cliSupportsIncludeScreenshot(cli)) {
+		args = { ...args, include_screenshot: false };
+	}
 	// Without an explicit object, some CLI versions wait for JSON on stdin.
 	const cliArgs = ["call", toolName, JSON.stringify(args ?? {})];
-
-	if (options?.raw) {
-		cliArgs.push("--raw");
-	}
-
-	cliArgs.push("--compact");
+	if (options?.raw && flags.raw) cliArgs.push("--raw");
+	if (flags.compact) cliArgs.push("--compact");
 
 	const { stdout, stderr } = await execFileAsync(cli, cliArgs, {
 		signal: options?.signal,
@@ -110,6 +111,32 @@ export async function callTool(
 	}
 
 	return normalizeResult(JSON.parse(stdout.trim()), options?.raw);
+}
+
+let flagProbe: Promise<{ raw: boolean; compact: boolean }> | undefined;
+let screenshotProbe: Promise<boolean> | undefined;
+
+function cliFlags(cli: string) {
+	flagProbe ??= execFileAsync(cli, ["call", "--help"], { timeout: 5_000 })
+		.then(({ stdout, stderr }) => ({ raw: /--raw\b/.test(stdout + stderr), compact: /--compact\b/.test(stdout + stderr) }))
+		.catch(() => ({ raw: false, compact: false }));
+	return flagProbe;
+}
+
+function cliSupportsIncludeScreenshot(cli: string): Promise<boolean> {
+	screenshotProbe ??= cliFlags(cli).then(({ compact }) => execFileAsync(cli, ["call", "get_config", "{}", ...(compact ? ["--compact"] : [])], { timeout: 10_000 }))
+		.then(({ stdout }) => {
+			const parsed = JSON.parse(stdout.trim());
+			const config = parsed?.structuredContent ?? parsed;
+			return typeof config?.get_window_state === "object" && config.get_window_state !== null;
+		})
+		.catch(() => false);
+	return screenshotProbe;
+}
+
+export function resetCliProbes(): void {
+	flagProbe = undefined;
+	screenshotProbe = undefined;
 }
 
 // The socket returns MCP CallTool.Result. The CLI usually unwraps structuredContent.
