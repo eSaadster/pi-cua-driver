@@ -178,7 +178,10 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
     const grade=await fixture.grade();
     const negative_ok=deny ? trial.policy.some(p=>p.reason==='benchmark deny-first policy'&&p.als) && !trial.rpcs.some(r=>['click','set_value','run_steps'].includes(r.name)) && !grade.pass && !grade.server_events.length : undefined;
     const stock_rejected=preflight ? trial.rpcs.some(r=>r.refusal?.code==='invalid_arguments' && /element_index/.test(r.refusal.message)) : undefined;
-    const decisionsExpected=finder?0:(deny||preflight?1:fixture.allow.length);
+    // A deterministic-first build reports each step's decision source. Its measured Zen calls must
+    // equal the model decisions it reports; older builds call Zen once per action (once when denied).
+    const reported=goalResult?.details?.decisions;
+    const decisionsExpected=finder?0:preflight?1:Array.isArray(reported)?reported.filter(d=>d.source!=='deterministic').length:(deny?1:fixture.allow.length);
     const instrumentation_ok=metrics.model_calls===decisionsExpected && (decisionsExpected===0||metrics.decision_ms>0);
     const liveError=livePi?(trial.piTurns.find(t=>t.error)?.error??(rootCalls!==1||rootViolations?'Pinned model did not issue exactly one authorized goal':
       trial.piTurns.length!==2||trial.piTurns.at(-1)?.stop_reason!=='stop'?'Pinned model did not finish with a final response':undefined)):undefined;
