@@ -40,6 +40,7 @@ let tokenSnapshots = false;
 let mockScreenshots = false;
 let beforeRead = () => {};
 let failedFusedStep = false;
+let lostFusedReply = false;
 function snapshot() {
 	return { tree_markdown: currentTree, ...(tokenSnapshots && {
 		pid: currentPid, window_id: currentWindow, snapshot_id: `s${requests.length.toString(16).padStart(8, "0")}`, ui_tree_revision: requests.length,
@@ -66,7 +67,12 @@ const server = createServer((socket) => {
 		}
 		const failed = !setup && requests.length === failAt;
 		if (!setup && ["click", "set_value"].includes(request.name)) afterAction(request.name);
-		if (request.name === "run_steps" && !failedFusedStep) afterAction(request.args.steps[0].tool);
+		if (request.name === "run_steps" && !failedFusedStep) {
+			afterAction(request.args.steps[0].tool);
+			if (lostFusedReply) {
+				return socket.write('{"ok":true,"result":', () => socket.destroy());
+			}
+		}
 		if (request.name === "get_window_state") beforeRead();
 		if (request.name === "start_recording") recordingDir = request.args.output_dir;
 		if (request.name === "stop_recording") recordingDir = undefined;
@@ -143,6 +149,7 @@ beforeEach(() => {
 	tokenSnapshots = false;
 	mockScreenshots = false;
 	failedFusedStep = false;
+	lostFusedReply = false;
 	clearSnapshots();
 	zen.length = 0;
 	zenReply = () => { throw new Error("Unexpected Zen request") };
@@ -581,6 +588,76 @@ test("fused navigation polls through changed loading trees until a control or th
 		"get_window_state", "get_window_state", "run_steps", "get_window_state",
 		"get_window_state", "run_steps", "get_window_state",
 	]);
+});
+
+test("a control that disappears during the decision stops before any mutation", async () => {
+	const goal = prepareTokenGoal();
+	const decide = zenReply;
+	zenReply = (body) => {
+		currentTree = '[3] AXLink "Other"';
+		return decide(body);
+	};
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.error, "chosen control changed before dispatch");
+	assert.equal(result.details.attempted_unverified, false);
+	assert.equal(zen.length, 1);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
+});
+
+test("a snapshot token rotated after authorization refuses the original action", async () => {
+	const goal = prepareTokenGoal();
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		// Another observation of the same row invalidates the token even when
+		// the row number and label did not change.
+		await execute("cua_get_accessibility_tree", target);
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.error, "AX snapshot changed before the approved goal action.");
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state"]);
+});
+
+const duplicateSettings = '[3] AXLink "Settings"\n[4] AXLink "Settings"';
+
+test("duplicate approved controls stop before any Zen call or mutation", async () => {
+	const goal = prepareTokenGoal();
+	currentTree = duplicateSettings;
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.error, "no unique approved control is available");
+	assert.equal(zen.length, 0);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state"]);
+});
+
+test("a duplicate that appears during the decision stops before any mutation", async () => {
+	const goal = prepareTokenGoal();
+	const decide = zenReply;
+	zenReply = (body) => {
+		currentTree = duplicateSettings;
+		return decide(body);
+	};
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.error, "chosen control changed before dispatch");
+	assert.equal(result.details.attempted_unverified, false);
+	assert.equal(zen.length, 1);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
+});
+
+test("an incomplete fused reply after mutation is not retried or sent through the CLI", async () => {
+	const goal = prepareTokenGoal();
+	lostFusedReply = true;
+	const mutations: string[] = [];
+	afterAction = (name) => { mutations.push(name); };
+	const cliBefore = await readFile(join(dir, "calls"), "utf8");
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.attempted_unverified, true);
+	assert.match(String(result.details.error), /closed the connection during run_steps/);
+	assert.deepEqual(mutations, ["click"]);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps"]);
+	assert.equal(await readFile(join(dir, "calls"), "utf8"), cliBefore);
 });
 
 test("modern capability opts out of screenshots on cold and warm AX reads only", async () => {
