@@ -9,6 +9,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { registerHooks } from 'node:module';
 import { Type } from '@sinclair/typebox';
 import { createWarmChrome, prepare } from './fixtures.mjs';
+import { openDaemonProbe } from './daemon-probe.mjs';
 import { finderDisclosure, uniqueFinderFolder } from './finder-rows.mjs';
 import { instrument, policy, scope, summarize, timeDecision, timeSettle } from './trace.mjs';
 
@@ -80,7 +81,7 @@ function scriptMessage(model, call) {
 
 async function runTrial(arm, kind, stratum, pair, opts={}) {
   const {deny=false, preflight=false, pool}=opts;
-  let fixture, session, unsubscribe, trial, row;
+  let fixture, session, unsubscribe, trial, row, cursorBefore, cursorAtTiming;
   const build=arm==='B_final'?candidate:baseline;
   try {
     fixture=await prepare(kind,manifest,pool);
@@ -89,6 +90,7 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
     const goalArgs=finder?fixture.target:{...fixture.target,goal:fixture.goal,allow:fixture.allow,done:fixture.done};
     trial={fixture, deny, compat:arm==='A'||arm==='B_smoke', auth:[], policy:[], decisions:[], rpcs:[], wrong_target_actions:0, goalId:'bench-goal'};
     build.daemon.closeDaemonConnection();
+    cursorBefore=await cursor.setCursor(true);
     if (stratum==='warm') {
       const warm={fixture,started:performance.now(),rpcs:[],decisions:[],auth:[],wrong_target_actions:0};
       await scope.run(warm,()=>build.client.callTool('get_window_state',{...fixture.target,include_screenshot:false}));
@@ -150,6 +152,8 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
     unsubscribe=session.subscribe(e=>{
       if (e.type==='tool_execution_end' && e.toolName===rootTool) goalResult={details:e.result?.details, isError:e.isError};
     });
+    cursorAtTiming=await cursor.cursorState();
+    if(arm!=='B_final'||stratum==='cold') assert.equal(cursorAtTiming,true,'Implicit cursor must be enabled before timing');
     trial.started=performance.now();
     await scope.run(trial,()=>session.agent.prompt(`${finder?fixture.goal:manifest.livePiE2E.prompt}\n${JSON.stringify(goalArgs)}`));
     const metrics=summarize(trial,performance.now()-trial.started);
@@ -167,6 +171,7 @@ async function runTrial(arm, kind, stratum, pair, opts={}) {
     unsubscribe?.(); session?.dispose(); build.daemon.closeDaemonConnection();
     try {const note=await fixture?.cleanup();if(note)row.cleanup_note=note;} catch (e) {row.cleanup_note=e.message;row.pass=false;row.fail=true;}
   }
+  row.cursor={before_setup:cursorBefore,at_timing:cursorAtTiming};
   await appendFile(rowsFile,JSON.stringify(row)+'\n');
   console.log(`${kind} ${stratum} ${pair} ${arm}${deny?' deny':''}: ${row.pass?'PASS':'FAIL'} ${row.driver_overhead_ms?.toFixed(1)??''} ${row.goal?.error??row.error?.split('\n')[0]??''}`);
   return row;
@@ -177,8 +182,10 @@ const settings=pi.SettingsManager.inMemory({defaultTools:['cua_execute_goal','cu
 const modelRuntime=await pi.ModelRuntime.create({authPath:join(work,'auth.json'),modelsPath:null,allowModelNetwork:false,refreshOnCreate:false});
 const model=modelRuntime.getModel(manifest.pi.provider,manifest.pi.model);
 assert(model,'Pinned Pi model absent from SDK catalog');
-await writeFile(join(out,'manifest.json'),JSON.stringify({...manifest,actual:env,candidate:candidate?.sha??null,pairs,cold,kinds,chromeControlsSkipped:!!opt['skip-controls'],scriptedPiInference:true},null,2));
+await writeFile(join(out,'manifest.json'),JSON.stringify({...manifest,actual:env,candidate:candidate?.sha??null,pairs,cold,kinds,chromeControlsSkipped:!!opt['skip-controls'],cursorIsolation:'restore and verify enabled before every trial setup; restore original state at end',scriptedPiInference:true},null,2));
 process.env.CUA_OPENCODE_API_KEY='pi-cua-benchmark-stub';
+const cursor=await openDaemonProbe(socket);
+const initialCursor=await cursor.cursorState();
 const restore=instrument(socket);
 const rows=[];
 try {
@@ -197,5 +204,8 @@ try {
       for(let pair=1;pair<=count;pair++) for(const arm of pair%2===1?['A',b]:[b,'A']) rows.push(await runTrial(arm,kind,stratum,pair,{pool}));
     } finally {await pool?.close();}
   }
-} finally {restore();moduleHooks.deregister();for(const {hook} of intervals)delete globalThis[Symbol.for(hook)];await rm(work,{recursive:true,force:true});}
+} finally {
+  try {await cursor.setCursor(initialCursor);}
+  finally {cursor.close();restore();moduleHooks.deregister();for(const {hook} of intervals)delete globalThis[Symbol.for(hook)];await rm(work,{recursive:true,force:true});}
+}
 if (rows.some(r=>!r.pass)) process.exitCode=1;
