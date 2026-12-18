@@ -12,11 +12,17 @@ The extension sends a capped list of controls and nonempty static text. One Chro
 
 Run `/cua-run search {"city":"London"}` to replay a saved workflow in TypeScript, with no model call. The extension resolves each saved control against the live AX tree and stops if the target is missing or ambiguous.
 
-Two features call OpenCode Zen's free `jev-1.13-free` model for choices that depend on what the app shows. Smart replay repairs a renamed control. `cua_execute_goal` runs a branching navigation loop in one Pi call. Each call sends a short `state` and up to 16 candidate labels, and a live test returned in about 0.5 to 0.8 seconds.
+`cua_execute_goal` runs a navigation loop in one Pi call. It acts without a model call when only one approved control is visible, or when `ordered: true` identifies the next control. For an unresolved branch or opt-in smart replay of a renamed control, Pi can ask OpenCode Zen's free `jev-1.13-free` model to choose from up to 16 candidate labels.
+
+`cua_execute_goal` can run an approved action and read the next AX tree in one driver request. Pi still checks the action before the driver runs it. If the app needs more time to show the next control, the extension can read the window again.
+
+On supported drivers, AX-only reads over the socket skip screenshot capture.
 
 On socket connect, the extension disables the default agent cursor and clears any action delays reported by the daemon. Driver 0.5.5 reports no such delays.
 
 In a local test, `get_screen_size` took a median of 0.32 ms over a warm socket and 45.99 ms through the CLI. The test ran 25 calls per method on driver 0.5.5. It measured driver calls only.
+
+The [live benchmark](scripts/bench/README.md) reports end-to-end time for Chrome goals and breaks out model time.
 
 If Pi is already open, run `/reload`. If an older workflow stores numeric indices, record it again to create a `skill.json` for `/cua-run`.
 
@@ -114,7 +120,7 @@ If an app update renames a control, add `--smart`: `/cua-run --smart search`. Sm
 
 ## Run a branching goal in one call
 
-Use `cua_execute_goal` when the next step depends on what the app shows. You approve exact controls up front. Zen picks among the approved controls that are currently visible until a completion check passes locally.
+Use `cua_execute_goal` when the next step depends on what the app shows. Approve exact controls up front and specify a local completion check. Use `ordered: true` for a known sequence. Zen is only needed when more than one approved control is visible and the order does not settle the choice.
 
 ```json
 {
@@ -151,7 +157,8 @@ If the connection drops after dispatch, the app may already have received the ac
 | --- | --- |
 | Find an app or window | `cua_launch_app`, `cua_list_apps`, `cua_list_windows` |
 | Read a window | `cua_get_accessibility_tree`, `cua_get_window_state`, `cua_screenshot`, `cua_zoom` |
-| Run a sequence | `cua_batch`, `cua_execute_goal` |
+| Run a sequence | `cua_batch`, `cua_run_steps`, `cua_execute_goal` |
+| Verify a window outcome | `cua_verify_state` |
 | Click or scroll | `cua_click`, `cua_double_click`, `cua_right_click`, `cua_scroll` |
 | Enter text or send keys | `cua_set_value`, `cua_type_text`, `cua_type_text_chars`, `cua_press_key`, `cua_hotkey` |
 | Record or replay | `cua_set_recording`, `cua_get_recording_state`, `cua_replay_trajectory` |
