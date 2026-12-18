@@ -28,9 +28,21 @@ If nothing matches, offer to save the new workflow. **Record only with explicit 
 
 ## Act on the AX tree
 
-Start with the launch tree. For another window or a refresh, use `cua_get_accessibility_tree({pid, window_id})` or `cua_get_window_state({pid, window_id, mode:"ax"})`. Only the latest tree stays in model context. If the tree is truncated, pass `query` with a role, label or identifier. A filtered result with no matches does not mean the window is empty.
+Start with the launch tree. For another window or a refresh, use `cua_get_accessibility_tree({pid, window_id})` or `cua_get_window_state({pid, window_id, mode:"ax"})`. After acting, re-read with `since:"latest"` to get only what changed. Each read starts with a header line naming its `snapshot`, `rev`, `on_current_space` and `ax_role`. Only the newest tree stays whole in model context; older ones become "Superseded snapshot sXXXX" summaries, and a recovery read after a failed step keeps the previous read visible as labelled evidence. If the tree is truncated, pass `query` with a role, label or identifier. A filtered result with no matches does not mean the window is empty.
 
-- Use `element_index` whenever available. Take indices from the latest AX read for the same `(pid, window_id)`. A new snapshot replaces the map.
+### Pick the right field
+
+Two fields can share a name. Before typing into a search, filter or recipient field, check its `placeholder` and the labelled container above it (for example `AXGroup (Home)` versus `AXGroup (New message)`). A sidebar "Find a conversation…" filter is not a "To" field: typing there never adds a recipient. A control marked `enabled=false` is not actionable.
+
+### Unverified input and other Spaces
+
+- A reply with `effect:"unverifiable"` or `committed:"unproven"` means the input was sent but not confirmed. The extension refuses the next input to that app until a read shows the result. Read, compare with what you expected, and never repeat the input blindly: on web content that duplicates text.
+- When the header says `on_current_space=false`, the tree can lag the app. An unchanged `rev` is not proof of freshness. Two identical reads at least 250 ms after the input reconcile it, or ask the user to bring the window forward.
+- `delivery_mode:"foreground"` and pixel `x`/`y` are fallbacks for a refused background route or a target missing from the tree. Use them only with the user's permission.
+- Before an irreversible step (send, submit), prove the precondition with `cua_verify_state` or an `expect` check (recipient chip present, composer label names the recipient, Send enabled). After it, prove the result independently (composer empty and a new message row). A driver `ok` is not proof. `unknown` is not success.
+- Use the `cua_*` tools rather than the raw `cua-driver` CLI.
+
+- Use `element_index` whenever available. Take indices from the latest AX read for the same `(pid, window_id)`. A new snapshot replaces the map. An index that the live read did not return is refused, never remapped; pass `snapshot_id` to make the source snapshot explicit.
 - Replace a field with `cua_set_value({pid, window_id, element_index, value})`. Insert text with `cua_type_text({pid, window_id, element_index, text})`. Use `cua_type_text_chars` only when Unicode input or required keystroke simulation cannot work through AX. Leave `delay_ms` unset; the extension no longer forces it to 0.
 - **Terminals and custom-drawn apps do not accept AX text writes.** Ghostty, Terminal, iTerm2, cmux, Warp and similar apps render their own text. The driver can report that text was inserted when the terminal still shows an empty prompt. A success reply is not delivery. Check with `cua_screenshot` before sending Return or retrying. Prefer the app's CLI or launch command for terminal work. For a terminal click its pane first; keystrokes posted to a backgrounded terminal with no focused window are discarded without an error.
 - Group known actions on a stable window into one `cua_batch`. Pass shared `pid` and `window_id` once. Leave `delay_ms` at zero unless the app needs time between actions.
@@ -46,9 +58,9 @@ Start with the launch tree. For another window or a refresh, use `cua_get_access
 }
 ```
 
-End the batch before a navigation, dialog, menu expansion or other change that requires new indices.
+Every batch step is validated before the first runs, and a step the driver cannot verify stops the batch. End the batch before a navigation, dialog, menu expansion or other change that requires new indices. When steps need checks or you want the result in the same call, use `cua_run_steps({pid, window_id, steps:[{tool, args, expect}], observe:{}})`: one driver request, stops at the first failure, never resent.
 
-When the next step depends on what the app shows, use one `cua_execute_goal` call instead of many turns. Pass the window, a short non-sensitive `goal`, an `allow` list of exact approved controls (press or set_value with fixed values), and a `done` condition checked locally against the live AX tree. Free Zen decisions choose only among currently visible approved controls. Each approved action runs at most once. The loop stops at the step limit, on an undecided answer, or when no unique approved control is visible, and returns the current AX tree. Never include credentials, submissions, deletions or payments in `allow`. Verify each action or batch with an AX read. Check the intended change, not just the success flag. On a batch error, use the returned AX tree to resume at the failed step. If the window closed, resolve the new window first.
+When the next step depends on what the app shows, use one `cua_execute_goal` call instead of many turns. Pass the window, a short non-sensitive `goal`, an `allow` list of exact approved controls (press or set_value with fixed values), and a `done` condition checked locally against the live AX tree. A step with exactly one visible approved control runs without a model call; set `ordered:true` for a linear flow. Free Zen decisions are used only when several approved controls are visible at once, and each result reports `decisions` with their source. Each approved action runs at most once. The loop stops at the step limit, on an undecided answer, or when no unique approved control is visible, and returns the current AX tree. Never include credentials, submissions, deletions or payments in `allow`. Verify each action or batch with an AX read. Check the intended change, not just the success flag. On a batch error, use the returned AX tree to resume at the failed step. If the window closed, resolve the new window first.
 
 **Only if the target AX tree is empty**, retry AX once for Chromium or Electron. If it stays empty (for example, a canvas or custom WebView), use `cua_screenshot({pid, window_id})`. Use window-local pixels from that image, measured from the top left. Never use vision or SoM for routine inspection. Chromium pixel right-clicks can act as left-clicks.
 

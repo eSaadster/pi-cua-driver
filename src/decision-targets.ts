@@ -1,4 +1,4 @@
-import type { AXNode, Selector } from "./ax.js";
+import { isDisabled, type AXNode, type Selector } from "./ax.js";
 
 export const navigationRoles = ["AXButton", "AXLink", "AXTab", "AXRadioButton", "AXPopUpButton", "AXDisclosureTriangle", "AXMenuItem"] as const;
 export const fieldRoles = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"] as const;
@@ -14,7 +14,7 @@ export function blockedTarget(target: Selector): boolean {
 }
 
 export function actionable(node: AXNode): boolean {
-	return node.index !== undefined && !!(node.title || node.label || node.identifier) && !/\bdisabled(?:=true)?\b(?![=])/.test(node.state);
+	return node.index !== undefined && !!(node.title || node.label || node.identifier) && !isDisabled(node);
 }
 
 export function labelOf(node: Selector): string {

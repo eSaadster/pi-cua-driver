@@ -14,7 +14,10 @@ interface Goal {
 	allow: Action[];
 	done: { target: Selector; value?: string };
 	max_steps?: number;
+	ordered?: boolean;
 }
+
+export type DecisionSource = "deterministic" | "jev" | "abstain";
 
 type Invoke = (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<CuaResult>;
 
@@ -42,6 +45,7 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 	const used = new Set<number>();
 	let nodes: AXNode[] = [];
 	let attempted = false;
+	const decisions: Array<{ step: number; source: DecisionSource; action?: number }> = [];
 
 	async function read() {
 		const snap = await scanWindow(pid, window_id, runSignal);
@@ -66,7 +70,7 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 		const tree_markdown = compactAX(nodes);
 		const summary = `${status === "done" ? "Goal verified" : `Goal stopped: ${reason}`} (${used.size} actions completed).`;
 		const warning = attempted ? "\nThe last action may have run. Inspect the window before retrying." : "";
-		const details = { pid, window_id, status, completed: used.size, error: reason, attempted_unverified: attempted, tree_markdown };
+		const details = { pid, window_id, status, completed: used.size, error: reason, attempted_unverified: attempted, decisions, tree_markdown };
 		return {
 			content: [{ type: "text", text: `${summary}${warning}\nCurrent AX tree:\n${tree_markdown || "(no controls)"}` }],
 			details, structuredContent: details, isError: status !== "done",
@@ -79,14 +83,37 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 			if (used.size >= max_steps) return result("stopped", "step limit reached");
 			const options = availableOptions();
 			if (!options.length) return result("stopped", "no unique approved control is available");
-			// Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
-			const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
-			const choice = await pickDecision(state, "Which currently available, approved action advances the stated goal right now?", options, runSignal);
+			const step = decisions.length + 1;
+			let choice: string | undefined;
+			let source: DecisionSource;
+			if (goal.ordered) {
+				// Linear flow: only the next unused action in list order may run.
+				const next = goal.allow.findIndex((_, i) => !used.has(i));
+				choice = options.find(({ id }) => id === `a${next}`)?.id;
+				source = "deterministic";
+				if (!choice) {
+					decisions.push({ step, source });
+					return result("stopped", "the next approved control in order is not available");
+				}
+			} else if (options.length === 1) {
+				// One visible approved control: nothing to decide, and the tree is already fresh.
+				choice = options[0].id;
+				source = "deterministic";
+			} else {
+				// A real branch. Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
+				const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
+				choice = await pickDecision(state, "Which currently available, approved action advances the stated goal right now?", options, runSignal);
+				source = choice ? "jev" : "abstain";
+			}
+			decisions.push({ step, source, ...(choice && { action: Number(choice.slice(1)) }) });
 			if (!choice) return result("stopped", "no confident next action");
 			const i = Number(choice.slice(1));
 			const action = goal.allow[i];
-			await read();
-			if (finished()) break;
+			// The window may have changed while the model decided. A local choice uses the read it was made from.
+			if (source === "jev") {
+				await read();
+				if (finished()) break;
+			}
 			const node = visible(nodes, action.target);
 			if (!node || !actionable(node) || blockedTarget(node)) return result("stopped", "chosen control changed before dispatch");
 			const tool = action.action === "press" ? "click" : "set_value";

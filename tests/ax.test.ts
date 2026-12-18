@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ContextEvent } from "@mariozechner/pi-coding-agent";
-import { compactAX, parseAX } from "../src/ax.js";
+import { compactAX, isDisabled, parseAX } from "../src/ax.js";
+import { actionable } from "../src/decision-targets.js";
 import { compactContext } from "../src/context.js";
 import { resolveSelector } from "../src/trajectory.js";
 
@@ -61,3 +62,41 @@ test("only the newest CUA AX tree reaches the model, preserving errors and sessi
 	assert.equal(messages[0].details.tree_markdown, "snapshot-0");
 	assert.equal(compactContext({ type: "context", messages: compact }), undefined);
 });
+
+// Shape of the failed Slack run: a sidebar filter and a composer in one window.
+const twoPane = `- [16] AXWindow "New message - Workspace - Slack" [actions=[raise]]
+  - AXGroup "New message - Workspace - Slack"
+    - [17] AXWebArea "New message - Workspace - Slack"
+      - AXGroup (Workspace)
+        - AXGroup (Home)
+          - AXGroup (Home)
+            - [45] AXButton (New message) [actions=[press]]
+            - [46] AXTextField (Channel or user name) [placeholder="Find a conversation…" actions=[press]]
+            - [48] AXOutline (Channels and direct messages)
+              - [49] AXRow (Direct Messages) [actions=[press]]
+                - [50] AXRow (Test User (active)) [actions=[press]]
+      - AXGroup (New message)
+        - [180] AXTextField (To) [placeholder="Add people" actions=[press]]
+        - [205] AXTextArea (Message (no recipients selected)) [actions=[press]]
+        - [206] AXButton (Send now) [enabled=false actions=[press]]`;
+
+test("Slack-run bug: the sidebar filter and the To field are distinguishable, and a disabled Send is not actionable", () => {
+	const nodes = parseAX(twoPane);
+	const out = compactAX(nodes);
+	assert.match(out, /AXGroup \(Home\)\n\s+\[45\] AXButton \(New message\)/);
+	assert.match(out, /\[46\] AXTextField \(Channel or user name\) placeholder="Find a conversation…"/);
+	assert.match(out, /AXOutline \(Channels and direct messages\)\n\s+\[49\] AXRow/);
+	assert.match(out, /AXGroup \(New message\)\n\s+\[180\] AXTextField \(To\) placeholder="Add people"/);
+	assert.match(out, /\[206\] AXButton \(Send now\) enabled=false/);
+	// Unlabelled wrappers and the window-title web area stay out.
+	assert.doesNotMatch(out, /AXWebArea|AXGroup "New message - Workspace/);
+	const send = nodes.find((node) => node.index === 206)!;
+	assert.equal(isDisabled(send), true);
+	assert.equal(actionable(send), false);
+	assert.equal(actionable(nodes.find((node) => node.index === 180)!), true);
+	// A query keeps the container that explains where the match lives.
+	assert.equal(compactAX(nodes, "Channel or user"), 'AXGroup (Workspace)\n  AXGroup (Home)\n    [46] AXTextField (Channel or user name) placeholder="Find a conversation…"');
+	// A placeholder cannot fake a state.
+	assert.equal(parseAX('- [7] AXButton (Go) [placeholder="disabled" actions=[press]]')[0].state, "");
+});
+

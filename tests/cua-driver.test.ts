@@ -41,8 +41,12 @@ let mockScreenshots = false;
 let beforeRead = () => {};
 let failedFusedStep = false;
 let lostFusedReply = false;
+// Per-test overrides of a tool's structuredContent, and extra read metadata.
+let replies: Record<string, (args: Record<string, unknown>) => unknown> = {};
+let snapshotExtra: Record<string, unknown> = {};
+let lostRunSteps = false;
 function snapshot() {
-	return { tree_markdown: currentTree, ...(tokenSnapshots && {
+	return { tree_markdown: currentTree, ...snapshotExtra, ...(tokenSnapshots && {
 		pid: currentPid, window_id: currentWindow, snapshot_id: `s${requests.length.toString(16).padStart(8, "0")}`, ui_tree_revision: requests.length,
 	}) };
 }
@@ -60,7 +64,7 @@ const server = createServer((socket) => {
 			const reply = cursorReply(request.args);
 			if (reply) return socket.write(JSON.stringify(reply) + "\n");
 		}
-		if (request.name === "lost_reply") return socket.destroy();
+		if (request.name === "lost_reply" || (request.name === "run_steps" && lostRunSteps)) return socket.destroy();
 		if (request.name === "timeout") return;
 		if (request.name === "driver_error" || request.args.window_id === 404) {
 			return socket.write('{"ok":false,"error":"bad request"}\n');
@@ -94,7 +98,7 @@ const server = createServer((socket) => {
 				{ type: "text", text: failed ? "AX write failed" : ax ? currentTree : "OK" },
 				...(ax && mockScreenshots && request.args.include_screenshot !== false ? [{ type: "image", mimeType: "image/png", data: "AA==" }] : []),
 			],
-			structuredContent: responses[request.name] ?? { name: request.name },
+			structuredContent: replies[request.name]?.(request.args) ?? responses[request.name] ?? { name: request.name },
 		};
 		const response = Buffer.from(JSON.stringify({ ok: true, result }) + "\n");
 		// Split a UTF-8 character across reads, including a separate frame terminator.
@@ -150,6 +154,9 @@ beforeEach(() => {
 	mockScreenshots = false;
 	failedFusedStep = false;
 	lostFusedReply = false;
+	lostRunSteps = false;
+	replies = {};
+	snapshotExtra = {};
 	clearSnapshots();
 	zen.length = 0;
 	zenReply = () => { throw new Error("Unexpected Zen request") };
@@ -221,7 +228,9 @@ test("rejects nested batches, negative delays and invalid action arguments", asy
 	assert.equal(Value.Check(schema, { ...batch, delay_ms: -1 }), false);
 	const result = await execute("cua_batch", { ...target, actions: [{ tool: "cua_set_value", args: { element_index: 1 } }] });
 	assert.match(String(result.details.error), /value/);
-	assert.deepEqual(requests.map((r) => r.name), ["get_window_state"]);
+	assert.equal(result.details.dispatched, false);
+	// A client-side validation error runs nothing and must not rotate the live snapshot.
+	assert.deepEqual(requests.map((r) => r.name), []);
 });
 
 test("respects nested Pi policy errors and cancellation during the inter-step delay", async () => {
@@ -467,13 +476,24 @@ test("cua_execute_goal follows free decisions over approved controls, verifies c
 	const result = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
 	assert.equal(result.details.status, "done", JSON.stringify(result.content));
 	assert.equal(result.details.completed, 3);
-	assert.deepEqual(zen.map((call) => JSON.parse(call.state).completed.length), [0, 1, 2]);
+	// One visible approved control per screen: nothing to decide, so no model call.
+	assert.equal(zen.length, 0);
+	assert.deepEqual((result.details.decisions as Array<{ source: string }>).map((d) => d.source), ["deterministic", "deterministic", "deterministic"]);
 	const actions = () => requests.filter((r) => r.name !== "get_window_state").map(({ name, args }) => [name, args.element_index, args.value]);
 	assert.deepEqual(actions(), [["click", 3, undefined], ["click", 8, undefined], ["set_value", 9, "Oslo"]]);
-	// Advance the fake window after each dispatched action so the loop sees progress.
+	// One read per step, plus the first: no post-decision re-read without a model wait.
+	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 4);
 
-	// The caller's own goal text may be sent; the set_value payload must never be.
+	// A real branch (several approved controls visible at once) goes to Zen.
 	// Only the goal text and control labels reach Zen. The set_value payload must never be serialized.
+	requests.length = 0;
+	step = 0;
+	currentTree = '[3] AXLink "Settings"\n[8] AXTab "General"\n[9] AXTextField (City) = ""';
+	afterAction = () => { currentTree = screens[3]; };
+	const branched = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
+	assert.equal(branched.details.status, "done", JSON.stringify(branched.content));
+	assert.equal(zen.length, 1);
+	assert.deepEqual((branched.details.decisions as Array<{ source: string }>).map((d) => d.source), ["jev"]);
 	assert.deepEqual([...new Set(zen.map((call) => call.questions.pick.criteria.a2).filter(Boolean))],
 		['set_value {"role":"AXTextField","label":"City"}']);
 	assert.ok(zen.every((call) => !JSON.stringify(call).includes('"Oslo"')));
@@ -485,13 +505,14 @@ test("cua_execute_goal follows free decisions over approved controls, verifies c
 	assert.equal(Value.Check(tools.get("cua_execute_goal")!.parameters, { ...target, goal: "x", allow, done, max_steps: 0 }), false);
 	zen.length = 0;
 	requests.length = 0;
-	currentTree = screens[0];
+	currentTree = '[3] AXLink "Settings"\n[8] AXTab "General"';
 	zenReply = ({ questions }) => { const ids = Object.keys(questions.pick.criteria); return { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "none", confidence: 0.5,
 		probabilities: Object.fromEntries(ids.map((id) => [id, +(1 / ids.length).toFixed(4)])) } } }; };
 	const stopped = await execute("cua_execute_goal", { ...target, goal: "Set the city", allow, done });
 	assert.equal(stopped.isError, true);
 	assert.equal(stopped.details.error, "no confident next action");
 	assert.match(stopped.content[0].type === "text" ? stopped.content[0].text : "", /\[3\] AXLink "Settings"/);
+	assert.deepEqual((stopped.details.decisions as Array<{ source: string }>).map((d) => d.source), ["abstain"]);
 	assert.deepEqual(actions(), []);
 });
 
@@ -500,7 +521,7 @@ test("cua_execute_goal reports the window and marks the action unverified if dis
 	process.env.CUA_OPENCODE_API_KEY = "k";
 	zenReply = ({ questions }) => { const ids = Object.keys(questions.pick.criteria); return { usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a0", confidence: 0.99,
 		probabilities: { a0: 0.95, ...Object.fromEntries(ids.filter((i) => i !== "a0").map((id) => [id, +(0.05 / (ids.length - 1)).toFixed(4)])) } } } }; };
-	requests.length = 0; failAt = 3;
+	requests.length = 0; failAt = 2;
 	const result = await execute("cua_execute_goal", { ...target, goal: "Open settings", allow: [{ action: "press", target: { role: "AXLink", title: "Settings" } }], done: { target: { role: "AXStaticText", title: "Done" } } });
 	assert.equal(result.details.status, "stopped");
 	assert.equal(result.details.attempted_unverified, true);
@@ -528,10 +549,10 @@ test("approved nested action fuses observation and caches its successor token", 
 		return nested.executeTool(name, args);
 	} });
 	assert.equal(result.details.status, "done");
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps"]);
-	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000002:3", post_action_wait: "none" } }], observe: { include_screenshot: false, since: null } });
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
+	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000001:3", post_action_wait: "none" } }], observe: { include_screenshot: false, since: null } });
 	await execute("cua_click", { ...target, element_index: 9 });
-	assert.deepEqual(requests.at(-1)?.args, { ...target, element_token: "s00000003:9" });
+	assert.deepEqual(requests.at(-1)?.args, { ...target, element_token: "s00000002:9" });
 });
 
 test("denied nested action never reaches the driver; a failed fused step never retries", async () => {
@@ -540,13 +561,13 @@ test("denied nested action never reaches the driver; a failed fused step never r
 		return { result: { content: [{ type: "text", text: "denied by policy" }] }, isError: true };
 	} });
 	assert.match(String(denied.details.error), /denied by policy/);
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state"]);
 	requests.length = 0;
 	failedFusedStep = true;
 	const failed = await execute("cua_execute_goal", goal, nested);
 	assert.equal(failed.details.attempted_unverified, true);
 	assert.match(String(failed.details.error), /fused step failed/);
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps"]);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
 });
 
 test("modified nested arguments use an ordinary token action and successor read", async () => {
@@ -556,17 +577,17 @@ test("modified nested arguments use an ordinary token action and successor read"
 		return nested.executeTool(name, { ...args, count: 1 });
 	} });
 	assert.equal(result.details.status, "done");
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "click", "get_window_state"]);
-	assert.equal(requests[2].args.element_token, "s00000002:3");
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "click", "get_window_state"]);
+	assert.equal(requests[1].args.element_token, "s00000001:3");
 });
 
 test("a focus-only or index-only change in the fused successor still allows one settle poll", async () => {
 	const goal = prepareTokenGoal();
 	afterAction = () => { currentTree = '[17] AXLink "Settings" [focused=true]'; };
-	beforeRead = () => { if (requests.length === 4) currentTree = tokenDone; };
+	beforeRead = () => { if (requests.length === 3) currentTree = tokenDone; };
 	const result = await execute("cua_execute_goal", goal, nested);
 	assert.equal(result.details.status, "done");
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps", "get_window_state"]);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps", "get_window_state"]);
 });
 
 test("fused navigation polls through changed loading trees until a control or the done marker is ready", async () => {
@@ -578,20 +599,29 @@ test("fused navigation polls through changed loading trees until a control or th
 	};
 	afterAction = () => { currentTree = '[17] AXGroup "Loading"'; };
 	beforeRead = () => {
-		if (requests.length === 4) currentTree = '[8] AXLink "Review"';
-		if (requests.length === 7) currentTree = tokenDone;
+		if (requests.length === 3) currentTree = '[8] AXLink "Review"';
+		if (requests.length === 5) currentTree = tokenDone;
 	};
 	const result = await execute("cua_execute_goal", goal, nested);
 	assert.equal(result.details.status, "done");
 	assert.equal(result.details.completed, 2);
+	// Each screen shows one approved control, so neither step waits on Zen or re-reads.
+	assert.equal(zen.length, 0);
 	assert.deepEqual(requests.map(({ name }) => name), [
-		"get_window_state", "get_window_state", "run_steps", "get_window_state",
-		"get_window_state", "run_steps", "get_window_state",
+		"get_window_state", "run_steps", "get_window_state", "run_steps", "get_window_state",
 	]);
 });
 
-test("a control that disappears during the decision stops before any mutation", async () => {
+function branchGoal() {
 	const goal = prepareTokenGoal();
+	currentTree = '[3] AXLink "Settings"\n[6] AXLink "Help"';
+	goal.allow.push({ action: "press", target: { role: "AXLink", title: "Help" } });
+	zenReply = () => ({ usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a0", confidence: 1, probabilities: { a0: 1, a1: 0, none: 0 } } } });
+	return goal;
+}
+
+test("a control that disappears during the decision stops before any mutation", async () => {
+	const goal = branchGoal();
 	const decide = zenReply;
 	zenReply = (body) => {
 		currentTree = '[3] AXLink "Other"';
@@ -615,7 +645,7 @@ test("a snapshot token rotated after authorization refuses the original action",
 	} });
 	assert.equal(result.details.status, "stopped");
 	assert.equal(result.details.error, "AX snapshot changed before the approved goal action.");
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state"]);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
 });
 
 const duplicateSettings = '[3] AXLink "Settings"\n[4] AXLink "Settings"';
@@ -631,7 +661,7 @@ test("duplicate approved controls stop before any Zen call or mutation", async (
 });
 
 test("a duplicate that appears during the decision stops before any mutation", async () => {
-	const goal = prepareTokenGoal();
+	const goal = branchGoal();
 	const decide = zenReply;
 	zenReply = (body) => {
 		currentTree = duplicateSettings;
@@ -656,7 +686,7 @@ test("an incomplete fused reply after mutation is not retried or sent through th
 	assert.equal(result.details.attempted_unverified, true);
 	assert.match(String(result.details.error), /closed the connection during run_steps/);
 	assert.deepEqual(mutations, ["click"]);
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "run_steps"]);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
 	assert.equal(await readFile(join(dir, "calls"), "utf8"), cliBefore);
 });
 
@@ -695,6 +725,155 @@ test("concurrent calls receive their own replies; driver errors and lost replies
 	assert.equal(await readFile(join(dir, "calls"), "utf8"), "");
 });
 
+
+// assert.deepEqual(requests, []) narrows the array type; read it again untyped.
+function lastRequest() {
+	return (requests as Array<{ name: string; args: Record<string, unknown> }>).at(-1);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot identity, stale indices, unverified outcomes and the native surface
+// ---------------------------------------------------------------------------
+
+test("an index outside the live snapshot or a superseded snapshot_id is refused before dispatch", async () => {
+	tokenSnapshots = true;
+	const read = await execute("cua_get_accessibility_tree", { ...target, query: "Search" });
+	assert.match(read.content[0].type === "text" ? read.content[0].text : "", /snapshot=s00000001 .*query=Search/);
+	requests.length = 0;
+	const stale = await execute("cua_click", { ...target, element_index: 7 });
+	assert.equal(stale.isError, true);
+	assert.match(String(stale.details.error), /Index 7 is not in live snapshot s00000001 \(query "Search"\)/);
+	const superseded = await execute("cua_set_value", { ...target, element_index: 5, value: "x", snapshot_id: "s00000009" });
+	assert.match(String(superseded.details.error), /Snapshot s00000009 is superseded/);
+	assert.deepEqual(requests, []);
+	await execute("cua_set_value", { ...target, element_index: 5, value: "x", snapshot_id: "s00000001" });
+	assert.deepEqual(lastRequest()?.args, { ...target, element_token: "s00000001:5", value: "x" });
+});
+
+test("a batch refused at step 1 before dispatch keeps the live snapshot and reads nothing", async () => {
+	tokenSnapshots = true;
+	await execute("cua_get_accessibility_tree", target);
+	requests.length = 0;
+	const result = await execute("cua_batch", { ...target, actions: [{ tool: "cua_click", args: { element_index: 99 } }] });
+	assert.equal(result.isError, true);
+	assert.equal(result.details.dispatched, false);
+	assert.deepEqual(requests, []);
+	await execute("cua_click", { ...target, element_index: 4 });
+	assert.equal(lastRequest()?.args.element_token, "s00000001:4");
+});
+
+test("a dispatched failure labels its recovery read, and compaction keeps the earlier queried read as evidence", async () => {
+	tokenSnapshots = true;
+	const queried = await execute("cua_get_accessibility_tree", { ...target, query: "Go" });
+	failAt = 3;
+	const failed = await execute("cua_batch", { ...target, actions: [batch.actions[0], { tool: "cua_set_value", args: { element_index: 5, value: "v" } }] });
+	assert.equal(failed.details.ax_role, "recovery");
+	assert.match(failed.content[0].type === "text" ? failed.content[0].text : "", /Recovery read .*\n.*ax_role=recovery/);
+	const { compactContext } = await import("../src/context.js");
+	const message = (toolName: string, result: CuaResult, i: number) => ({ role: "toolResult" as const, toolName, toolCallId: `c${i}`, timestamp: i, isError: !!result.isError, content: result.content, details: result.details });
+	const messages = [message("cua_get_accessibility_tree", queried, 0), message("cua_batch", failed, 1)];
+	const compact = compactContext({ type: "context", messages } as never)!.messages;
+	const evidence = JSON.stringify(compact[0]);
+	assert.match(evidence, /Evidence only: snapshot s00000001 was superseded by s00000004/);
+	assert.match(evidence, /AXButton/);
+});
+
+test("launch keeps the read's snapshot identity and Space metadata", async () => {
+	tokenSnapshots = true;
+	snapshotExtra = { on_current_space: false, off_space_staleness: "This window is on another Space" };
+	const result = await execute("cua_launch_app", { name: "Test" });
+	assert.equal(result.details.snapshot_id, "s00000002");
+	assert.equal(result.details.on_current_space, false);
+	assert.match(result.content[0].type === "text" ? result.content[0].text : "", /on_current_space=false ax_role=live\n⚠ Window is on another Space/);
+});
+
+test("replay sends a fresh snapshot token, never a raw index, on token drivers", async () => {
+	tokenSnapshots = true;
+	const path = join(dir, ".pi", "cua-trajectories", "tokens");
+	await mkdir(path, { recursive: true });
+	await writeFile(join(path, "skill.json"), JSON.stringify({ version: 1, steps: [
+		{ tool: "cua_click", bundle_id: "test.app", window_title: "Form", selector: { role: "AXButton", identifier: "go" }, args: {} },
+	] }));
+	await execute("cua_replay_trajectory", { path });
+	const click = requests.find((r) => r.name === "click")!;
+	assert.equal(click.args.element_index, undefined);
+	assert.match(String(click.args.element_token), /^s[0-9a-f]{8}:4$/);
+});
+
+test("an unverified input blocks the next input until a read reconciles it", async () => {
+	replies.type_text = () => ({ effect: "unverifiable", delivery: { mode: "background" } });
+	await execute("cua_type_text", { ...target, text: "Test User", element_index: 5 });
+	const blocked = await execute("cua_type_text", { ...target, text: "Test User", element_index: 5 });
+	assert.equal(blocked.isError, true);
+	assert.match(String(blocked.details.error), /previous type_text on pid 100 was not verified/);
+	assert.equal(requests.filter((r) => r.name === "type_text").length, 1);
+	await execute("cua_get_window_state", target);
+	replies.type_text = () => ({ ok: true });
+	await execute("cua_press_key", { pid: 100, key: "return" });
+	assert.equal(requests.at(-1)?.name, "press_key");
+});
+
+test("off-Space reconciliation needs two identical reads at least 250 ms after the input", async () => {
+	snapshotExtra = { on_current_space: false, off_space_staleness: "other Space" };
+	await execute("cua_get_window_state", target);
+	replies.set_value = () => ({ committed: "unproven", effect: "unverifiable" });
+	await execute("cua_set_value", { ...target, element_index: 5, value: "Test User" });
+	await execute("cua_get_window_state", target);
+	assert.match(String((await execute("cua_click", { ...target, element_index: 4 })).details.error), /another Space/);
+	await new Promise((resolve) => setTimeout(resolve, 260));
+	await execute("cua_get_window_state", target);
+	const allowed = await execute("cua_click", { ...target, element_index: 4 });
+	assert.equal(allowed.isError, false);
+	assert.equal(requests.filter((r) => r.name === "set_value").length, 1);
+});
+
+test("a batch stops after a step the driver could not verify", async () => {
+	replies.set_value = () => ({ effect: "unverifiable" });
+	const result = await execute("cua_batch", { ...target, actions: [
+		{ tool: "cua_set_value", args: { element_index: 5, value: "Test User" } },
+		{ tool: "cua_press_key", args: { key: "return" } },
+	] });
+	assert.equal(result.isError, true);
+	assert.equal(result.details.unverified_step, 1);
+	assert.equal(result.details.completed, 1);
+	assert.deepEqual(requests.map((r) => r.name), ["set_value", "get_window_state"]);
+});
+
+test("cua_run_steps sends live tokens and checks, remembers the observation, and refuses stale indices", async () => {
+	tokenSnapshots = true;
+	await execute("cua_get_accessibility_tree", target);
+	requests.length = 0;
+	replies.run_steps = () => ({ ok: true, steps: [{ ok: true }, { ok: true }], observation: { ok: true, state: { pid: 100, window_id: 200, snapshot_id: "s000000aa", tree_markdown: '- [4] AXButton "Go"\n- [7] AXButton "Next"' } } });
+	const result = await execute("cua_run_steps", { ...target, steps: [
+		{ tool: "set_value", args: { element_index: 5, value: "x" } },
+		{ tool: "click", args: { element_index: 4 }, expect: [{ role: "button", name: "Next" }] },
+	], session: "fixture" });
+	assert.equal(result.isError, false);
+	assert.match(result.content[0].type === "text" ? result.content[0].text : "", /2\/2 steps ok[\s\S]*snapshot=s000000aa[\s\S]*\[7\] AXButton "Next"/);
+	assert.deepEqual(requests[0].args, { ...target, session: "fixture", observe: { include_screenshot: false }, steps: [
+		{ tool: "set_value", args: { pid: 100, window_id: 200, element_token: "s00000001:5", value: "x" } },
+		{ tool: "click", args: { pid: 100, window_id: 200, element_token: "s00000001:4" }, expect: [{ role: "button", name: "Next" }] },
+	] });
+	await execute("cua_click", { ...target, element_index: 7 });
+	assert.equal(requests.at(-1)?.args.element_token, "s000000aa:7");
+	requests.length = 0;
+	const stale = await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { element_index: 5 } }] });
+	assert.match(String(stale.details.error), /not in live snapshot s000000aa/);
+	assert.deepEqual(requests, []);
+});
+
+test("a lost run_steps reply is never resent and blocks further input until a read", async () => {
+	lostRunSteps = true;
+	const lost = await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { element_index: 4 } }] });
+	assert.match(String(lost.details.error), /reply was lost after dispatch/);
+	assert.equal(requests.filter((r) => r.name === "run_steps").length, 1);
+	assert.match(String((await execute("cua_click", { ...target, element_index: 4 })).details.error), /run_steps on pid 100 was not verified/);
+	assert.equal(requests.filter((r) => r.name === "click").length, 0);
+});
+
+
+
+// Keep last: it closes the mock daemon for the rest of the file.
 test("CLI fallback sends an explicit object if the socket is unavailable", async () => {
 	closeDaemonConnection();
 	server.close();

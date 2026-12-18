@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "verify": "npm run build && node scripts/verify/model-check.mjs 5 && node scripts/verify/pi-loader.mjs",
+    "perf": "npm run build && node scripts/verify/perf.mjs --dist dist"
   },
   "keywords": [
     "pi-package",

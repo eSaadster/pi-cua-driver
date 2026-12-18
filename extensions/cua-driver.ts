@@ -7,6 +7,7 @@ import { clearSnapshots, getWindowAX, launchWithAX, readWindow } from "../src/wi
 import { closeDaemonConnection } from "../src/daemon.js";
 import { compactContext } from "../src/context.js";
 import { executeGoal } from "../src/goal.js";
+import { runSteps, verifyState } from "../src/steps.js";
 import { maxCandidates } from "../src/decision.js";
 import { discardRecording, performAction, replay, replayLegacy, runSkill, setRecording } from "../src/trajectory.js";
 
@@ -23,6 +24,17 @@ const OptionalWindowId = Type.Optional(WindowIdParam);
 const OptionalElementIndex = Type.Optional(Type.Number({ description: "Element index from last get_window_state snapshot" }));
 const OptionalX = Type.Optional(Type.Number({ description: "X coordinate in window-local screenshot pixels" }));
 const OptionalY = Type.Optional(Type.Number({ description: "Y coordinate in window-local screenshot pixels" }));
+const OptionalSession = Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "Short public session label. Repeat it on every call of one task." }));
+const OptionalDelivery = Type.Optional(Type.Union([Type.Literal("background"), Type.Literal("foreground")], {
+	description: "background (default) never takes focus. foreground brings the window forward and sends real input: only when the user allowed it and the driver refused background delivery.",
+}));
+const OptionalSnapshotId = Type.Optional(Type.String({ pattern: "^s[0-9a-f]{8}$", description: "snapshot_id the element_index came from. Refused if that snapshot is no longer live." }));
+const ReadParams = {
+	since: Type.Optional(Type.String({ minLength: 1, description: "\"latest\" or an earlier snapshot_id of this window: return only what changed. Use it for re-reads after acting." })),
+	max_elements: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Cap on AX nodes walked (driver default 250)" })),
+	max_depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 64, description: "Cap on AX walk depth" })),
+	session: OptionalSession,
+};
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -101,10 +113,11 @@ const cuaGetWindowState = defineTool({
 		mode: Type.Optional(Type.Union([Type.Literal("ax"), Type.Literal("som"), Type.Literal("vision")], { default: "ax" })),
 		query: OptionalQuery,
 		image_out: Type.Optional(Type.String({ description: "Path to save an explicitly requested image" })),
+		...ReadParams,
 	}),
 	async execute(_id, params, signal) {
-		const { pid, window_id, mode = "ax", image_out } = params;
-		if (mode !== "vision") return readWindow(pid, window_id, signal, { mode, image_out, query: params.query });
+		const { pid, window_id, mode = "ax", image_out, query, since, max_elements, max_depth, session } = params;
+		if (mode !== "vision") return readWindow(pid, window_id, signal, { mode, image_out, query, since, max_elements, max_depth, session });
 		return callTool("get_window_state", { pid, window_id, capture_mode: mode, screenshot_out_file: image_out }, { signal, raw: true });
 	},
 });
@@ -115,9 +128,10 @@ const cuaGetAccessibilityTree = defineTool({
 	description: "Read a window's AX tree and populate element_index without taking a screenshot.",
 	promptSnippet: "Start window inspection here: AX tree and clickable indices, no image",
 	promptGuidelines: ["Retry an empty Chromium or Electron AX tree once before falling back to pixels."],
-	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam, query: OptionalQuery }),
+	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam, query: OptionalQuery, ...ReadParams }),
 	async execute(_id, params, signal) {
-		return getWindowAX(params.pid, params.window_id, signal, params.query);
+		const { pid, window_id, query, since, max_elements, max_depth, session } = params;
+		return readWindow(pid, window_id, signal, { query, since, max_elements, max_depth, session });
 	},
 });
 
@@ -151,6 +165,9 @@ const cuaClick = defineTool({
 		action: Type.Optional(Type.String({ description: "AX action override, e.g. 'pick' for AXMenuBarItem", default: "press" })),
 		count: Type.Optional(Type.Number({ description: "Click count (1=single, 2=double)", default: 1 })),
 		modifier: Type.Optional(Type.Array(Type.String(), { description: "Modifier keys: cmd, shift, option, ctrl" })),
+		snapshot_id: OptionalSnapshotId,
+		delivery_mode: OptionalDelivery,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("click", params, { signal });
@@ -173,6 +190,9 @@ const cuaRightClick = defineTool({
 		x: OptionalX,
 		y: OptionalY,
 		modifier: Type.Optional(Type.Array(Type.String())),
+		snapshot_id: OptionalSnapshotId,
+		delivery_mode: OptionalDelivery,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("right_click", params, { signal });
@@ -195,6 +215,9 @@ const cuaDoubleClick = defineTool({
 		x: OptionalX,
 		y: OptionalY,
 		modifier: Type.Optional(Type.Array(Type.String())),
+		snapshot_id: OptionalSnapshotId,
+		delivery_mode: OptionalDelivery,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("double_click", params, { signal });
@@ -218,6 +241,11 @@ const cuaTypeText = defineTool({
 		window_id: Type.Optional(WindowIdParam),
 		element_index: OptionalElementIndex,
 		delay_ms: Type.Optional(Type.Integer({ description: "Inter-key delay for the driver's synthesized-keystroke fallback, 0-200 ms. Leave unset to use the driver's default (30 ms).", minimum: 0, maximum: 200 })),
+		x: Type.Optional(Type.Number({ description: "Pixel x of the field, only when it is missing from the AX tree" })),
+		y: Type.Optional(Type.Number({ description: "Pixel y of the field, only when it is missing from the AX tree" })),
+		snapshot_id: OptionalSnapshotId,
+		delivery_mode: OptionalDelivery,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("type_text", params, { signal });
@@ -258,6 +286,8 @@ const cuaSetValue = defineTool({
 		window_id: WindowIdParam,
 		element_index: Type.Number({ description: "Element index of the target control" }),
 		value: Type.String({ description: "Value to set" }),
+		snapshot_id: OptionalSnapshotId,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("set_value", params, { signal });
@@ -281,6 +311,11 @@ const cuaPressKey = defineTool({
 		window_id: Type.Optional(WindowIdParam),
 		element_index: OptionalElementIndex,
 		modifiers: Type.Optional(Type.Array(Type.String(), { description: "Modifiers: cmd, shift, option, ctrl" })),
+		x: Type.Optional(Type.Number({ description: "Pixel x to focus first, only when the target is missing from the AX tree" })),
+		y: Type.Optional(Type.Number({ description: "Pixel y to focus first, only when the target is missing from the AX tree" })),
+		snapshot_id: OptionalSnapshotId,
+		delivery_mode: OptionalDelivery,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("press_key", params, { signal });
@@ -301,6 +336,8 @@ const cuaHotkey = defineTool({
 	parameters: Type.Object({
 		pid: PidParam,
 		keys: Type.Array(Type.String(), { description: "Key combo, e.g. ['cmd', 'c'] or ['cmd', 'shift', 's']" }),
+		delivery_mode: OptionalDelivery,
+		session: OptionalSession,
 	}),
 	async execute(_id, params, signal) {
 		return performAction("hotkey", params, { signal });
@@ -557,11 +594,22 @@ const batchActions = [
 	cuaPressKey, cuaHotkey, cuaScroll,
 ];
 
-function validateAction(name: string, args: Record<string, unknown>) {
+// TypeBox 0.34 returns an iterator with .First() and uses `path`; Pi 1.x loads
+// TypeBox 1.x, which returns an array and uses `instancePath`. Iterate both.
+export function firstError(schema: Parameters<typeof Value.Errors>[0], value: unknown): { where: string; message: string } | undefined {
+	for (const issue of Value.Errors(schema, value) as Iterable<{ path?: string; instancePath?: string; message: string; params?: Record<string, unknown> }>) {
+		const extra = issue.params?.additionalProperties ?? issue.params?.additionalProperty;
+		const names = Array.isArray(extra) ? extra.join(", ") : typeof extra === "string" ? extra : "";
+		const where = issue.instancePath ?? issue.path ?? "";
+		return { where: where || "/", message: names ? `${issue.message} (${names})` : issue.message };
+	}
+}
+
+export function validateAction(name: string, args: Record<string, unknown>) {
 	const action = batchActions.find((tool) => tool.name === name);
 	if (!action) throw new Error(`Unsupported GUI action: ${name}`);
-	const issue = Value.Errors({ ...action.parameters, additionalProperties: false }, args).First();
-	if (issue) throw new Error(`Invalid ${name} arguments at ${issue.path}: ${issue.message}`);
+	const issue = firstError({ ...action.parameters, additionalProperties: false }, args);
+	if (issue) throw new Error(`Invalid ${name} arguments at ${issue.where}: ${issue.message}`);
 	return action;
 }
 
@@ -572,6 +620,8 @@ const cuaBatch = defineTool({
 	promptSnippet: "Execute known GUI actions in sequence without model round trips",
 	promptGuidelines: [
 		"Use cua_batch for known steps on a stable window. End the batch before an action needs new indices or a decision.",
+		"Every step is validated before the first runs. A step the driver cannot verify stops the batch: read the window before going on.",
+		"Prefer cua_run_steps when steps need wait_for/expect checks or you want the result read in the same call.",
 	],
 	executionMode: "sequential",
 	parameters: Type.Object({
@@ -584,7 +634,7 @@ const cuaBatch = defineTool({
 		delay_ms: Type.Optional(Type.Integer({ description: "Delay between actions in milliseconds", minimum: 0, maximum: 2147483647, default: 0 })),
 	}),
 	async execute(id, params, signal, _onUpdate, ctx) {
-		return runBatch(params, (name, args) => invokeAction(id, name, args, signal, ctx), signal);
+		return runBatch(params, (name, args) => invokeAction(id, name, args, signal, ctx), signal, validateAction);
 	},
 });
 
@@ -600,6 +650,63 @@ async function invokeAction(id: string, name: string, args: Record<string, unkno
 	}
 	return action.execute(id, args, signal, undefined, ctx);
 }
+
+const Check = Type.Record(Type.String(), Type.Unknown(), { description: "{role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, timeout_ms?}" });
+
+const cuaRunSteps = defineTool({
+	name: "cua_run_steps",
+	label: "CUA Run Steps",
+	executionMode: "sequential",
+	description: "Run ordered GUI actions in one driver request, with optional wait_for/expect checks per step and one observation read of what changed. Stops at the first failing step and never retries.",
+	promptSnippet: "Act and observe in one driver call, with per-step checks",
+	promptGuidelines: [
+		"Use cua_run_steps for known actions that need proof: add expect checks (for example {role:'button', name:'Send', enabled:true}) and keep observe:{} to get what changed.",
+		"Element indices must come from the latest read of the same window. A stale index refuses the whole call before any input.",
+		"If the reply reports unverified steps or no observation, read the window before any further input. Never resend the same steps blindly.",
+		"delivery_mode:'foreground' or foreground_fallback:true bring the window forward: use them only when the user allowed it.",
+	],
+	parameters: Type.Object({
+		pid: PidParam,
+		window_id: WindowIdParam,
+		steps: Type.Array(Type.Object({
+			tool: Type.Union(["click", "double_click", "right_click", "set_value", "type_text", "press_key", "hotkey", "scroll"].map((name) => Type.Literal(name))),
+			args: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "That tool's arguments; element_index from the latest read, or role/name to target by name" })),
+			wait_for: Type.Optional(Check),
+			expect: Type.Optional(Type.Array(Check, { minItems: 1, maxItems: 4 })),
+			timeout_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000 })),
+		}, { additionalProperties: false }), { minItems: 1, maxItems: 64 }),
+		observe: Type.Optional(Type.Union([Type.Record(Type.String(), Type.Unknown()), Type.Null()], {
+			description: "Observation read after the last step; default {} (changes since your last read, no screenshot). null skips it.",
+		})),
+		delivery_mode: OptionalDelivery,
+		foreground_fallback: Type.Optional(Type.Boolean({ description: "Retry a background-refused step once in the foreground. Only with the user's permission." })),
+		delay_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 2000 })),
+		session: OptionalSession,
+	}),
+	async execute(_id, params, signal) {
+		return runSteps(params, signal);
+	},
+});
+
+const cuaVerifyState = defineTool({
+	name: "cua_verify_state",
+	label: "CUA Verify State",
+	description: "Check up to 8 predicates against one window in the driver: element exists/enabled/selected/value_equals by role and label_contains. Each is satisfied, unsatisfied or unknown; unknown is never success.",
+	promptSnippet: "Prove a postcondition (recipient chosen, button enabled, value set) without guessing",
+	promptGuidelines: [
+		"Use cua_verify_state at checkpoints before an irreversible step (sending, submitting) and after it.",
+		"Treat unknown as not verified. Read the window or add another independent check.",
+	],
+	parameters: Type.Object({
+		pid: PidParam,
+		window_id: WindowIdParam,
+		expect: Type.Array(Type.Record(Type.String(), Type.Unknown()), { minItems: 1, maxItems: 8, description: "Predicates, for example {element:{selector:{role:'AXButton', label_contains:'Send'}, enabled:true}}" }),
+		session: OptionalSession,
+	}),
+	async execute(_id, params, signal) {
+		return verifyState(params, signal);
+	},
+});
 
 const SelectorParam = Type.Object({
 	role: Type.String({ minLength: 1, maxLength: 40 }),
@@ -617,6 +724,7 @@ const cuaExecuteGoal = defineTool({
 	promptGuidelines: [
 		"Use for authorized navigation or form preparation with genuine branching. Use cua_batch for known actions.",
 		"Only approve controls and text the user authorized. Keep credentials, private goals, submissions and irreversible actions out of the loop.",
+		"A step with exactly one visible approved control runs without a model call. Set ordered:true for a linear flow; Zen decides only real branches.",
 	],
 	parameters: Type.Object({
 		pid: PidParam,
@@ -631,6 +739,7 @@ const cuaExecuteGoal = defineTool({
 			value: Type.Optional(Type.String({ maxLength: 2000, description: "Exact AX value to check locally, when provided" })),
 		}, { additionalProperties: false }),
 		max_steps: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, default: 5 })),
+		ordered: Type.Optional(Type.Boolean({ description: "Run allow in list order: the next unused visible action goes without a model decision. Default false." })),
 	}),
 	async execute(id, params, signal, _onUpdate, ctx) {
 		return executeGoal(params, (name, args, actionSignal) => invokeAction(id, name, args, actionSignal, ctx), signal);
@@ -648,6 +757,8 @@ function isDuplicateToolConflict(error: unknown): boolean {
 
 const allTools = [
 	cuaBatch,
+	cuaRunSteps,
+	cuaVerifyState,
 	cuaExecuteGoal,
 	cuaLaunchApp,
 	cuaListApps,
