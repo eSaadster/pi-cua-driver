@@ -2,6 +2,7 @@ import { axResult, compactAX } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
 import { noteFallback, noteInput } from "./guards.js";
 import { attachTimings, recordTiming, withTimings } from "./metrics.js";
+import { runStepsQuiet } from "./pacing.js";
 import { inputBlock, isRecording, mutatingTools, wireArgs } from "./trajectory.js";
 import { confirmSpace, knownOffSpace, markUnverified, recordRead, unverifiedReason, withNotes } from "./windows.js";
 
@@ -68,9 +69,9 @@ async function runStepsInner(params: RunSteps, signal?: AbortSignal): Promise<Cu
 	const observation: Args | undefined = observe === null ? undefined : { ...(observe ?? {}), include_screenshot: false };
 	let result: CuaResult;
 	try {
-		result = await callTool("run_steps", {
-			pid, window_id, steps: wireSteps, ...(observation && { observe: observation }), ...rest,
-		}, { signal, timeout: 65_000 });
+		result = await runStepsQuiet(wireSteps, (sent) => callTool("run_steps", {
+			pid, window_id, steps: sent, ...(observation && { observe: observation }), ...rest,
+		}, { signal, timeout: 65_000 }));
 	} catch (err) {
 		signal?.throwIfAborted();
 		// The request may have run. Never resend it: the next input waits for a read.

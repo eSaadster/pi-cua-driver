@@ -20,6 +20,13 @@
 //      labelled evidence tree (only after a recovery read), names every
 //      superseded snapshot, and is idempotent.
 //
+//   R5 Skipping the post-action wait never sends an input twice: the argument
+//      is added only to a value write, a step with its own expect, or a step
+//      whose successor has a wait_for; a caller's own choice is kept; a resend
+//      happens only after the driver refused the added argument before any
+//      step ran, and carries the caller's original arguments; after any such
+//      refusal, no later request adds the argument again.
+//
 // Usage: npm run build && node scripts/verify/model-check.mjs [depth] [deep R1 depth]
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -28,6 +35,7 @@ import { dirname, join } from "node:path";
 const root = join(dirname(fileURLToPath(import.meta.url)), "../../dist/src");
 const windows = await import(join(root, "windows.js"));
 const { compactContext } = await import(join(root, "context.js"));
+const pacing = await import(join(root, "pacing.js"));
 const DEPTH = Number(process.argv[2] ?? 7);
 const pid = 1, win = 2;
 
@@ -237,4 +245,72 @@ try {
 	console.error("Counterexample found:", error.message);
 	process.exit(1);
 }
-console.log(JSON.stringify({ R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, result: "no counterexample" }));
+// ---------------------------------------------------------------- R5
+const refusalText = "set_value: unknown argument post_action_wait; accepted: pid, window_id, element_token, value";
+const stepKinds = {
+	click: () => ({ tool: "click", args: { element_token: "s00000001:1" } }),
+	expecting: () => ({ tool: "click", args: { element_token: "s00000001:1" }, expect: [{ role: "button", name: "Next" }] }),
+	waiting: () => ({ tool: "click", args: { element_token: "s00000001:1" }, wait_for: { text: "Ready" } }),
+	write: () => ({ tool: "set_value", args: { element_token: "s00000001:2", value: "v" } }),
+	chosen: () => ({ tool: "set_value", args: { element_token: "s00000001:2", value: "v", post_action_wait: "default" } }),
+};
+const replyKinds = {
+	ok: (n) => ({ content: [], details: { steps: Array.from({ length: n }, () => ({ ok: true })) } }),
+	failed: () => ({ content: [{ type: "text", text: "element not found" }], details: {}, isError: true }),
+	echoed: () => ({ content: [{ type: "text", text: 'click failed after dispatch; effect unknown. args: {"post_action_wait":"none"}' }], details: {}, isError: true }),
+	refused: () => ({ content: [{ type: "text", text: refusalText }], details: { status: "refused", refusal: { code: "invalid_arguments", message: refusalText } }, isError: true }),
+	stepRefused: () => ({ content: [], details: { steps: [{ ok: false, message: refusalText }] } }),
+	lateRefused: () => ({ content: [], details: { steps: [{ ok: true }, { ok: false, message: refusalText }] } }),
+	partRefused: () => ({ content: [{ type: "text", text: refusalText }], details: { steps: [{ ok: true }] }, isError: true }),
+};
+const preDispatch = new Set(["refused", "stepRefused"]);
+const refusals = new Set(["refused", "stepRefused", "lateRefused", "partRefused"]);
+const calls = [
+	{ kind: "direct", args: { value: "v" } },
+	{ kind: "direct", args: { value: "v", post_action_wait: "default" } },
+	...Object.keys(stepKinds).flatMap((a) => [[a], ...Object.keys(stepKinds).map((b) => [a, b])]).map((names) => ({ kind: "steps", names })),
+];
+let pacings = 0;
+async function checkPacing(sequence) {
+	pacings++;
+	windows.clearSnapshots();
+	let learned = false;
+	for (const [call, replyKind] of sequence) {
+		const sent = [];
+		const send = async (payload) => {
+			sent.push(structuredClone(payload));
+			return replyKinds[sent.length === 1 ? replyKind : "ok"](call.kind === "steps" ? call.names.length : 0);
+		};
+		let original, added;
+		if (call.kind === "direct") {
+			original = call.args;
+			added = !learned && original.post_action_wait === undefined;
+			await pacing.callQuiet(original, send);
+			assert.deepEqual(sent[0], added ? { ...original, post_action_wait: "none" } : original, "R5 direct argument");
+		} else {
+			original = call.names.map((name) => stepKinds[name]());
+			const expected = original.map((step, i) => {
+				const eligible = step.tool === "set_value" || step.expect !== undefined || original[i + 1]?.wait_for !== undefined;
+				return !learned && eligible && step.args.post_action_wait === undefined ? { ...step, args: { ...step.args, post_action_wait: "none" } } : step;
+			});
+			added = JSON.stringify(expected) !== JSON.stringify(original);
+			await pacing.runStepsQuiet(original, send);
+			assert.deepEqual(sent[0], expected, "R5 step arguments");
+		}
+		const resend = added && preDispatch.has(replyKind);
+		assert.equal(sent.length, resend ? 2 : 1, `R5 sends after ${replyKind}: ${sent.length}`);
+		if (resend) assert.deepEqual(sent[1], original, "R5 resend keeps the caller's arguments");
+		if (added && refusals.has(replyKind)) learned = true;
+	}
+}
+const pacingAlphabet = calls.flatMap((call) => Object.keys(replyKinds).map((reply) => [call, reply]));
+try {
+	for (const a of pacingAlphabet) {
+		await checkPacing([a]);
+		for (const b of pacingAlphabet) await checkPacing([a, b]);
+	}
+} catch (error) {
+	console.error("Counterexample found (R5):", error.message);
+	process.exit(1);
+}
+console.log(JSON.stringify({ R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, R5: { call_sequences: pacings, max_length: 2 }, result: "no counterexample" }));

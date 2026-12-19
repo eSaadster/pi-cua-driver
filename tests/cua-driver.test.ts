@@ -215,7 +215,7 @@ test("batch shares a warm socket and dispatches ordered actions with matching sc
 	]);
 	assert.deepEqual(requests, [
 		{ method: "call", name: "click", args: { ...target, element_index: 4 } },
-		{ method: "call", name: "set_value", args: { ...target, element_index: 5, value: "hello" } },
+		{ method: "call", name: "set_value", args: { ...target, element_index: 5, value: "hello", post_action_wait: "none" } },
 		{ method: "call", name: "press_key", args: { pid: 100, key: "return" } },
 	]);
 });
@@ -344,7 +344,7 @@ test("recording captures pre-action selectors and /cua-run remaps changed IDs wi
 	await commands.get("cua-run")!('search {"city":"New York"}', ctx);
 	assert.deepEqual(notices, ["Completed 2 actions."]);
 	assert.deepEqual(requests.filter((r) => ["set_value", "click"].includes(r.name)).map((r) => r.args), [
-		{ pid: 101, window_id: 201, element_index: 65, value: "New York" },
+		{ pid: 101, window_id: 201, element_index: 65, value: "New York", post_action_wait: "none" },
 		{ pid: 101, window_id: 201, element_index: 64 },
 	]);
 	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 2);
@@ -827,7 +827,7 @@ test("an index outside the live snapshot or a superseded snapshot_id is refused 
 	assert.match(String(superseded.details.error), /Snapshot s00000009 is superseded/);
 	assert.deepEqual(requests, []);
 	await execute("cua_set_value", { ...target, element_index: 5, value: "x", snapshot_id: "s00000001" });
-	assert.deepEqual(lastRequest()?.args, { ...target, element_token: "s00000001:5", value: "x" });
+	assert.deepEqual(lastRequest()?.args, { ...target, element_token: "s00000001:5", value: "x", post_action_wait: "none" });
 });
 
 test("a batch refused at step 1 before dispatch keeps the live snapshot and reads nothing", async () => {
@@ -931,8 +931,8 @@ test("cua_run_steps sends live tokens and checks, remembers the observation, and
 	assert.equal(result.isError, false);
 	assert.match(result.content[0].type === "text" ? result.content[0].text : "", /2\/2 steps ok[\s\S]*snapshot=s000000aa[\s\S]*\[7\] AXButton "Next"/);
 	assert.deepEqual(requests[0].args, { ...target, session: "fixture", observe: { include_screenshot: false }, steps: [
-		{ tool: "set_value", args: { pid: 100, window_id: 200, element_token: "s00000001:5", value: "x" } },
-		{ tool: "click", args: { pid: 100, window_id: 200, element_token: "s00000001:4" }, expect: [{ role: "button", name: "Next" }] },
+		{ tool: "set_value", args: { pid: 100, window_id: 200, element_token: "s00000001:5", value: "x", post_action_wait: "none" } },
+		{ tool: "click", args: { pid: 100, window_id: 200, element_token: "s00000001:4", post_action_wait: "none" }, expect: [{ role: "button", name: "Next" }] },
 	] });
 	await execute("cua_click", { ...target, element_index: 7 });
 	assert.equal(requests.at(-1)?.args.element_token, "s000000aa:7");

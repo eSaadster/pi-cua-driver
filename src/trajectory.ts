@@ -12,6 +12,7 @@ import { fallbackBlock, noteFallback, noteInput, sendBlock } from "./guards.js";
 import { goalObservation, type GoalObservation } from "./goal-observation.js";
 import { maxCandidates, pickDecision } from "./decision.js";
 import { attachTimings, timed, withTimings } from "./metrics.js";
+import { callQuiet, runStepsQuiet } from "./pacing.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, selectorOf, shortlist, supportedFor } from "./decision-targets.js";
 
 const text = Type.String({ minLength: 1 });
@@ -154,7 +155,7 @@ async function dispatch(name: string, wire: Args, options: { signal?: AbortSigna
 	const target = { windowId: typeof wire.window_id === "number" ? wire.window_id : undefined, index: typeof args.element_index === "number" ? args.element_index : undefined };
 	let result: CuaResult;
 	try {
-		result = await callTool(name, wire, options);
+		result = name === "set_value" ? await callQuiet(wire, (sent) => callTool(name, sent, options)) : await callTool(name, wire, options);
 	} catch (error) {
 		options.signal?.throwIfAborted();
 		if (mutating) markUnverified(wire.pid as number, name, knownOffSpace(wire.pid as number), { ...target, reason: "lost" });
@@ -386,9 +387,9 @@ async function replayInner(path: string, params: Record<string, string>, delay: 
 						if (blocked) throw new Error(`step ${index + 1} (${item.tool}): ${blocked}`);
 						return { tool: "set_value", args: wireArgs(write).wire };
 					});
-					const batchResult = await dispatch("run_steps", {
-						pid, window_id, steps: wireSteps, observe: { include_screenshot: false, since: null },
-					}, { signal });
+					const batchResult = await runStepsQuiet(wireSteps, (sent) => dispatch("run_steps", {
+						pid, window_id, steps: sent, observe: { include_screenshot: false, since: null },
+					}, { signal }));
 					checkResult(batchResult);
 					const details = batchResult.details as { steps?: Array<{ ok?: boolean; message?: string }>; observation?: { ok?: boolean; state?: Record<string, unknown> } };
 					if (!Array.isArray(details.steps) || !details.steps.length || details.steps.some((entry) => entry?.ok !== true)) {

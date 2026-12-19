@@ -4,7 +4,7 @@
 // Zen is a local stub; --zen-ms adds a fixed delay to model a live decision.
 // This measures the extension's request pattern, not GUI or model latency.
 //
-// Usage: node scripts/verify/perf.mjs --dist <dist dir> [--dist <dist dir>] [--runs 20] [--zen-ms 0,650]
+// Usage: node scripts/verify/perf.mjs --dist <dist dir> [--dist <dist dir>] [--runs 20] [--zen-ms 0,650] [--forms]
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -14,7 +14,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const { values } = parseArgs({ options: { dist: { type: "string", multiple: true }, runs: { type: "string" }, "zen-ms": { type: "string" }, child: { type: "string" }, fixture: { type: "string" }, ordered: { type: "boolean" } } });
+const { values } = parseArgs({ options: { dist: { type: "string", multiple: true }, runs: { type: "string" }, "zen-ms": { type: "string" }, child: { type: "string" }, fixture: { type: "string" }, ordered: { type: "boolean" }, forms: { type: "boolean" } } });
 
 const fixtures = {
 	form: {
@@ -36,8 +36,102 @@ const fixtures = {
 	},
 };
 
-if (values.child) await child(values.child, values.fixture, Number(values["zen-ms"]), Number(values.runs), !!values.ordered);
+const formScenarios = ["run_steps with expect", "run_steps plain", "batch", "single set_value"];
+
+if (values.child && values.forms) await forms(values.child, values.fixture, Number(values.runs));
+else if (values.child) await child(values.child, values.fixture, Number(values["zen-ms"]), Number(values.runs), !!values.ordered);
+else if (values.forms) await formsParent();
 else await parent();
+
+
+async function formsParent() {
+	const dists = (values.dist ?? []).map((d) => resolve(d));
+	if (!dists.length) throw new Error("Pass --dist <dist dir> (for example dist).");
+	const rows = [];
+	for (const scenario of formScenarios) {
+		for (const dist of dists) {
+			const proc = spawn(process.execPath, [fileURLToPath(import.meta.url), "--forms", "--child", dist, "--fixture", scenario, "--runs", values.runs ?? "10"], { stdio: ["ignore", "pipe", "inherit"] });
+			let out = "";
+			proc.stdout.on("data", (chunk) => { out += chunk; });
+			await once(proc, "close");
+			rows.push({ scenario, dist, ...JSON.parse(out.trim().split("\n").at(-1)) });
+		}
+	}
+	console.log(JSON.stringify(rows, null, 1));
+}
+
+async function forms(dist, scenario, runs) {
+	const dir = await mkdtemp("/tmp/pi-cua-perf-");
+	const sock = join(dir, "d.sock");
+	const cli = join(dir, "cua-driver");
+	await writeFile(cli, `#!/bin/sh\nif [ "$1" = status ]; then echo 'running'; echo '  socket: ${sock}'; else echo '{}'; fi\n`, { mode: 0o700 });
+	process.env.CUADRIVER_PATH = cli;
+	const fields = ["First", "Last", "City"];
+	let seq = 0, held = 0, rpcs = 0, written = {};
+	const tree = () => [...fields.map((name, i) => `- [${i + 3}] AXTextField "${name}" = "${written[i + 3] ?? ""}"`), '- [6] AXButton "Continue"'].join("\n");
+	const state = () => ({ pid: 1, window_id: 2, snapshot_id: `s${(++seq).toString(16).padStart(8, "0")}`, ui_tree_revision: seq, tree_markdown: tree() });
+	const hold = async (args, ms) => {
+		if (args.post_action_wait === "none") return;
+		held += ms;
+		await new Promise((r) => setTimeout(r, ms));
+	};
+	const act = (tool, args) => { if (tool === "set_value") written[Number(String(args.element_token).split(":")[1])] = String(args.value); };
+	const server = createServer((socket) => {
+		let chain = Promise.resolve();
+		createInterface({ input: socket }).on("line", (line) => {
+			chain = chain.then(async () => {
+				const { name, args } = JSON.parse(line);
+				if (!["set_agent_cursor_enabled", "get_config", "set_config"].includes(name)) rpcs++;
+				let structured = { ok: true };
+				if (name === "get_window_state") structured = state();
+				else if (name === "run_steps") {
+					for (const [i, step] of args.steps.entries()) {
+						act(step.tool, step.args);
+						await hold(step.args, i === args.steps.length - 1 ? 300 : 100);
+					}
+					structured = { ok: true, steps: args.steps.map(() => ({ ok: true })), ...(args.observe && { observation: { ok: true, state: state() } }) };
+				} else if (name === "click" || name === "set_value") {
+					act(name, args);
+					await hold(args, 300);
+				}
+				socket.write(JSON.stringify({ ok: true, result: { content: [{ type: "text", text: structured.tree_markdown ?? "OK" }], structuredContent: structured } }) + "\n");
+			});
+		});
+	});
+	server.listen(sock);
+	await once(server, "listening");
+	const extension = (await import(pathToFileURL(join(dist, "extensions/cua-driver.js")).href)).default;
+	const tools = new Map();
+	extension({ registerTool: (t) => tools.set(t.name, t), registerCommand() {}, on() {} });
+	const run = (name, params) => tools.get(name).execute("perf", params, undefined, undefined, {});
+	const target = { pid: 1, window_id: 2 };
+	const samples = [];
+	let passed = 0;
+	for (let i = 0; i < runs; i++) {
+		written = {};
+		await run("cua_get_window_state", target);
+		const before = { held, rpcs };
+		const t0 = performance.now();
+		let result;
+		if (scenario === "single set_value") {
+			result = await run("cua_set_value", { ...target, element_index: 3, value: "a" });
+		} else if (scenario === "batch") {
+			result = await run("cua_batch", { ...target, actions: [...fields.map((_, f) => ({ tool: "cua_set_value", args: { element_index: f + 3, value: "v" + f } })), { tool: "cua_click", args: { element_index: 6 } }] });
+		} else {
+			const click = { tool: "click", args: { element_index: 6 }, ...(scenario === "run_steps with expect" && { expect: [{ role: "button", name: "Continue" }] }) };
+			result = await run("cua_run_steps", { ...target, steps: [...fields.map((_, f) => ({ tool: "set_value", args: { element_index: f + 3, value: "v" + f } })), click] });
+		}
+		const ms = performance.now() - t0;
+		const expected = scenario === "single set_value" ? 1 : fields.length;
+		if (!result.isError && Object.keys(written).length === expected) passed++;
+		samples.push({ ms, held: held - before.held, rpcs: rpcs - before.rpcs });
+	}
+	const q = (k) => { const v = samples.map((s) => s[k]).sort((a, b) => a - b); return +v[Math.max(0, Math.ceil(v.length * 0.5) - 1)].toFixed(1); };
+	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms"), driver_wait_ms_p50: q("held"), rpcs: q("rpcs") }));
+	server.close();
+	await rm(dir, { recursive: true, force: true });
+	process.exit(0);
+}
 
 async function parent() {
 	const dists = (values.dist ?? []).map((d) => resolve(d));
