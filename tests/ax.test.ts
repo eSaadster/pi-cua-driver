@@ -123,3 +123,42 @@ test("Slack-run bug: the sidebar filter and the To field are distinguishable, an
 	assert.equal(parseAX('- [7] AXButton (Go) [placeholder="disabled" actions=[press]]')[0].state, "");
 });
 
+test("X-run bug: values and titles that span lines keep their text, match a query and are not cut", () => {
+	const tree = `- [0] AXWindow "Saad (@eSaadster) / X - Google Chrome"
+  - [9] AXPopUpButton "UI Builder – Mockup Tool
+Has access to this site" [actions=[press]]
+  - AXGroup "Timeline: Saad’s posts"
+    - [115] AXGroup "Pinned Saad Verified account @eSaadster Oct 27 islamabad-chalo.saad-is.here.now I shrank Islamabad into a tiny planet you can walk around in your browser 🇵🇰 Faisal Mosque, the Monument, the Margallas, a chai dhaba, and yes, loadshedding. No download. Just chalo. Embedded video Play Video. 20 seconds long 2 replies, 3 reposts, Reposted, 7 likes" [actions=[press]]
+      - [113] AXPopUpButton "3 reposts. Reposted" [actions=[press]]
+      - [125] AXLink "islamabad-chalo.saad-is.here.now" [actions=[press]]
+      - [127] AXStaticText = "I shrank Islamabad into a tiny planet you can walk around in your browser 🇵🇰
+
+Faisal Mosque, the Monument, the Margallas, a chai dhaba, and yes, loadshedding.
+
+No download. Just chalo."
+      - [128] AXButton "Play Video. 20 seconds long" [actions=[press]]
+      - [140] AXStaticText = "I built pi-cua-driver so Pi can drive macOS apps in the background.
+
+ A few numbers from testing:
+- 0.32 ms vs. 46 ms median for the same driver call over a warm socket"
+  - [22] AXTextArea "Post text" = "pi-cua-driver: drive macOS apps via the accessibility tree, not screenshots.
+
+• Clicks by element index, no pixels
+• Background only, no focus steal
+• Verifies every action with a fresh AX read
+• Never presses Return for you, and refuses a second send until the composer has changed, so nothing goes out twice
+
+Written with it." [actions=[press]]`;
+	const nodes = parseAX(tree);
+	assert.deepEqual(nodes.map((node) => node.index), [0, 9, undefined, 115, 113, 125, 127, 128, 140, 22]);
+	assert.equal(nodes[1].title, "UI Builder – Mockup Tool\nHas access to this site");
+	assert.equal(compactAX(nodes, "Faisal Mosque"), 'AXGroup "Timeline: Saad’s posts"\n  [115] AXGroup "Pinned Saad Verified account @eSaadster Oct 27 islamabad-chalo.saad-is.here.now I shrank Islamabad into a tiny planet you can walk around in your browser 🇵🇰 Faisal Mosque, the Monument, the Margallas, a chai dhaba, and yes, loadshedding. No download. Just chalo. Embedded video Play Video. 20 seconds long 2 replies, 3 reposts, Reposted, 7 likes"\n    [127] AXStaticText = "I shrank Islamabad into a tiny planet you can walk around in your browser 🇵🇰\\n\\nFaisal Mosque, the Monument, the Margallas, a chai dhaba, and yes, loadshedding.\\n\\nNo download. Just chalo."');
+	assert.ok(compactAX(nodes, "Posts").includes(`[115] AXGroup "Pinned Saad Verified account @eSaadster Oct 27 islamabad-chalo.saad-is.here.now I shrank Islamabad into a tiny planet you can walk around in your browser 🇵🇰 Faisal Mosque, the Monument, the Margallas, a chai dhaba, and yes, loadshedding. No download. Just chalo. Embedded video Play Video. 20 seconds long 2 replies, 3 reposts, Reposted, 7 likes"\n`));
+	assert.match(compactAX(nodes), /\[115\] AXGroup "Pinned[^\n]*…\n/);
+	const composer = compactAX(nodes).split("\n").find((line) => line.includes("[22] AXTextArea"))!;
+	assert.ok(composer.length > 240);
+	assert.match(composer, /= "pi-cua-driver: drive macOS apps[^\n]*Written with it\."$/);
+	assert.match(compactAX(nodes), /\[128\] AXButton "Play Video\. 20 seconds long"/);
+	assert.match(compactAX(nodes), /\[140\] AXStaticText = "I built[^\n]*warm socket"/);
+	assert.equal(parseAX('- [1] AXButton "Odd " quote\n- [2] AXButton "Next"').length, 2);
+});

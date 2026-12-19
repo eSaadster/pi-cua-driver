@@ -87,10 +87,17 @@ const cuaListApps = defineTool({
 		"For the action loop, prefer cua_launch_app which returns pid directly — skip cua_list_apps.",
 	],
 	parameters: Type.Object({
-		filter: Type.Optional(Type.String({ description: "Optional name/bundle_id filter" })),
+		filter: Type.Optional(Type.String({ description: "Optional case-insensitive substring of the app name or bundle_id" })),
 	}),
 	async execute(_id, params, signal) {
-		return await callTool("list_apps", params, { signal });
+		const result = await callTool("list_apps", {}, { signal });
+		const needle = params.filter?.trim().toLowerCase();
+		const apps = result.details.apps;
+		if (!needle || result.isError || !Array.isArray(apps)) return result;
+		const matches = apps.filter((app) => [app?.name, app?.bundle_id].some((field) => typeof field === "string" && field.toLowerCase().includes(needle)));
+		const details = { ...result.details, apps: matches, filter: params.filter, unfiltered_count: apps.length };
+		const note = matches.length ? "" : `\nNo app name or bundle_id contains "${params.filter}" (${apps.length} apps listed without the filter).`;
+		return { ...result, details, structuredContent: details, content: [{ type: "text", text: JSON.stringify({ apps: matches }) + note }] };
 	},
 });
 

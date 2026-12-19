@@ -20,10 +20,38 @@ export interface AXNode extends Selector {
 // cua-driver 0.76: - [46] AXTextField (Channel or user name) [placeholder="Find…" enabled=false actions=[press]]
 // Parse the entire snapshot. The presentation limits below must never hide a
 // duplicate from the selector resolver or change the driver's index numbers.
+const rowStart = /^\s*(?:[-*] )?(?:\[(?:element_index )?\d+\]\s*)?AX\w+\b/;
+
+function openQuote(text: string): boolean {
+	return (text.replace(/\\./g, "").match(/"/g)?.length ?? 0) % 2 === 1;
+}
+
+export function joinRows(tree: string, start: RegExp = rowStart): string[] {
+	const lines = tree.split("\n");
+	const out: string[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		let row = lines[i];
+		if (start.test(row) && openQuote(row)) {
+			let end = i;
+			let joined = row;
+			while (++end < lines.length && !start.test(lines[end])) {
+				joined += "\n" + lines[end];
+				if (!openQuote(joined)) break;
+			}
+			if (end < lines.length && !openQuote(joined)) {
+				row = joined;
+				i = end;
+			}
+		}
+		out.push(row);
+	}
+	return out;
+}
+
 export function parseAX(tree: string): AXNode[] {
 	const nodes: AXNode[] = [];
-	for (const line of tree.split("\n")) {
-		const match = /^(\s*)(?:[-*] )?(?:\[(?:element_index )?(\d+)\]\s*)?(AX\w+)\b(.*)$/.exec(line);
+	for (const line of joinRows(tree)) {
+		const match = /^(\s*)(?:[-*] )?(?:\[(?:element_index )?(\d+)\]\s*)?(AX\w+)\b([\s\S]*)$/.exec(line);
 		if (!match) continue;
 		const [, indent, index, role, tail] = match;
 		const title = /^\s*"((?:[^"\\]|\\.)*)"/.exec(tail);
@@ -67,15 +95,22 @@ const containers = new Set(["AXGroup", "AXOutline", "AXList", "AXTable", "AXTabG
 const maxLines = 64;
 const maxCharacters = 3_500;
 const maxDepth = 6;
+const maxRow = 240;
+const maxWideRow = 2_000;
+const editable = new Set(["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]);
+
+function flat(text: string): string {
+	return text.replace(/\r?\n/g, "\\n");
+}
 
 function render(node: AXNode): string {
 	const { role, title, label, identifier, value, placeholder, state } = node;
 	const fields = [role];
-	if (title) fields.push(`"${title}"`);
-	if (label && label !== title) fields.push(`(${label})`);
+	if (title) fields.push(`"${flat(title)}"`);
+	if (label && label !== title) fields.push(`(${flat(label)})`);
 	if (identifier) fields.push(`id=${identifier}`);
-	if (value !== undefined && value !== title) fields.push(`= "${value}"`);
-	if (placeholder && placeholder !== label && placeholder !== title) fields.push(`placeholder="${placeholder}"`);
+	if (value !== undefined && value !== title) fields.push(`= "${flat(value)}"`);
+	if (placeholder && placeholder !== label && placeholder !== title) fields.push(`placeholder="${flat(placeholder)}"`);
 	if (state) fields.push(state);
 	return fields.join(" ");
 }
@@ -102,9 +137,9 @@ function renderCompact(nodes: AXNode[], query: string | undefined, allowStatic: 
 	const notice = "[AX truncated. Use query to narrow the result.]";
 	let size = 0;
 	let full = false;
-	function push(node: AXNode, body: string): boolean {
+	function push(node: AXNode, body: string, limit = maxRow): boolean {
 		const prefix = "  ".repeat(Math.min(ancestors.length, maxDepth)) + (node.index === undefined ? "" : `[${node.index}] `);
-		const line = prefix + (body.length > 240 ? body.slice(0, 239) + "…" : body);
+		const line = prefix + (body.length > limit ? body.slice(0, limit - 1) + "…" : body);
 		if (lines.length >= maxLines || size + line.length + 1 + notice.length > maxCharacters) {
 			lines.push(notice);
 			full = true;
@@ -132,9 +167,10 @@ function renderCompact(nodes: AXNode[], query: string | undefined, allowStatic: 
 		if (needle && !body.toLowerCase().includes(needle)) continue;
 		// Print each still-open labelled container once, directly above its first emitted control.
 		for (const container of pending.splice(0)) {
-			if (!push(container, render(container))) break;
+			const shown = render(container);
+			if (!push(container, shown, needle && shown.toLowerCase().includes(needle) ? maxWideRow : maxRow)) break;
 		}
-		if (full || !push(node, body)) break;
+		if (full || !push(node, body, needle || editable.has(role) ? maxWideRow : maxRow)) break;
 	}
 	return lines.join("\n");
 }

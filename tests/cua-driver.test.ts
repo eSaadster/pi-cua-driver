@@ -958,6 +958,43 @@ function textOf(result: CuaResult): string {
 }
 const sid = (n: number) => `s${n.toString(16).padStart(8, "0")}`;
 
+test("X-run bug: cua_list_apps filters locally and never sends the filter the driver rejects", async () => {
+	replies.list_apps = (args) => "filter" in args ? { error: "list_apps: unknown argument filter" } : { apps: [
+		{ name: "Finder", bundle_id: "com.apple.finder", pid: 460, running: true },
+		{ name: "Google Chrome", bundle_id: "com.google.Chrome", pid: 437, running: true },
+	] };
+	const chrome = await execute("cua_list_apps", { filter: "chrome" });
+	assert.deepEqual(lastRequest()?.args, {});
+	assert.deepEqual((chrome.details.apps as Array<{ pid: number }>).map((app) => app.pid), [437]);
+	assert.equal(JSON.parse(textOf(chrome)).apps[0].name, "Google Chrome");
+	assert.equal(((await execute("cua_list_apps", { filter: " " })).details.apps as unknown[]).length, 2);
+	assert.match(textOf(await execute("cua_list_apps", { filter: "x.com" })), /^\{"apps":\[\]\}\nNo app name or bundle_id contains "x\.com" \(2 apps listed/);
+});
+
+test("X-run bug: a passed expect on an unproven write is shown with what it observed, not as unverified", async () => {
+	tokenSnapshots = true;
+	await execute("cua_get_accessibility_tree", target);
+	const observed = '[5] AXTextArea "Post text" value="pi-cua-driver: drive macOS apps via the accessibility tree, …"';
+	const reply = (ok: boolean) => ({ ok: true, steps: [{
+		ok: true, committed: "unproven", message: "📨 Sent (unverified) AXValue on [5] AXTextArea. Commit unproven.",
+		expect: [{ check: 'AXTextArea with text "pi-cua-driver" is shown, value contains "pi-cua-driver"', observed, ok, waited_ms: 175 }],
+	}], observation: { ok: true, state: snapshot() } });
+	replies.run_steps = () => reply(true);
+	const step = { tool: "set_value", args: { element_index: 5, value: "pi-cua-driver: drive macOS apps" }, expect: [{ role: "AXTextArea", value_contains: "pi-cua-driver" }] };
+	const proven = textOf(await execute("cua_run_steps", { ...target, steps: [step] }));
+	assert.ok(proven.includes(`step 1 expect passed: AXTextArea with text "pi-cua-driver" is shown, value contains "pi-cua-driver"; observed: ${observed}`));
+	assert.doesNotMatch(proven, /sent but not verified/);
+	assert.match(proven, /That is the proof for this write[^\n]*another read or verify call will not add to it/);
+	snapshotExtra = { on_current_space: false };
+	const offSpace = textOf(await execute("cua_run_steps", { ...target, steps: [step] }));
+	snapshotExtra = {};
+	assert.match(offSpace, /expect passed[\s\S]*not reconciled yet/);
+	await execute("cua_get_accessibility_tree", target);
+	replies.run_steps = () => reply(false);
+	const failed = textOf(await execute("cua_run_steps", { ...target, steps: [step] }));
+	assert.match(failed, /sent but not verified[\s\S]*step 1 expect FAILED/);
+});
+
 test("Slack replay: an absent Space flag is checked with list_windows, and the settled read flags the unchanged title", async () => {
 	const reads: object[] = [slack.firstRead, slack.onRead("s00000562", 1797601647686570), slack.noChange("s00000563", "s00000562", 1797601647686570, "on")];
 	replies.get_window_state = () => reads.shift();

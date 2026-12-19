@@ -29,6 +29,10 @@ function error(text: string, details: Args = {}): CuaResult {
 	return { content: [{ type: "text", text }], details: { error: text, ...details }, isError: true };
 }
 
+function flatLine(text: string): string {
+	return text.replace(/\r?\n/g, "\\n");
+}
+
 function unsupported(result: CuaResult, tool: string): CuaResult | undefined {
 	const text = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
 	if (result.isError && /unknown tool|no such tool|tool not found|not a known tool|unsupported tool/i.test(text)) {
@@ -98,7 +102,17 @@ async function runStepsInner(params: RunSteps, signal?: AbortSignal): Promise<Cu
 		markUnverified(pid, "run_steps", knownOffSpace(pid), { windowId: window_id, index: typeof index === "number" ? index : undefined, details: flagged });
 	}
 	const lines = [`run_steps: ${okCount}/${steps.length} steps ok${failed ? `; stopped at step ${reported.indexOf(failed) + 1}: ${failed.message ?? "failed"}` : ""}.`];
-	if (unverified) lines.push("Some steps were sent but not verified. Confirm their effect from the observation or a new read before further input.");
+	const checked = (step: Args | undefined) => Array.isArray(step?.expect) && step.expect.length > 0 && step.expect.every((check: Args) => check?.ok === true);
+	const proven = unverified && reported.filter((step) => unverifiedReason(step ?? {})).every(checked) && !unverifiedReason(details);
+	if (proven) lines.push("The driver could not confirm the input itself, but the expect checks on it passed (below). That is the proof for this write: a web text area's tree row often shows no value, so another read or verify call will not add to it. Go on, unless the observed row is not the control you wrote to.");
+	else if (unverified) lines.push("Some steps were sent but not verified. Confirm their effect from the observation or a new read before further input.");
+	for (const [i, step] of reported.entries()) {
+		for (const check of Array.isArray(step?.expect) ? step.expect as Args[] : []) {
+			const verdict = check?.ok === true ? "passed" : check?.ok === false ? "FAILED" : "unknown";
+			const what = typeof check?.check === "string" ? check.check : JSON.stringify(check);
+			lines.push(`step ${i + 1} expect ${verdict}: ${what}${typeof check?.observed === "string" ? `; observed: ${flatLine(check.observed)}` : ""}`);
+		}
+	}
 	const state = details.observation?.state;
 	let out: CuaResult = { content: [], details: { ...details, ok_steps: okCount, failed_step: failed ? reported.indexOf(failed) + 1 : undefined } };
 	if (details.observation?.ok && state && (typeof state.tree_markdown === "string" || typeof state.tree_diff === "string")) {

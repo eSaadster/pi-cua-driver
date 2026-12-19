@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { axResult, compactAX, parseAX, type AXNode, type Selector } from "./ax.js";
+import { joinRows, axResult, compactAX, parseAX, type AXNode, type Selector } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
 import { attachTimings, recordTiming, timedSync, withTimings } from "./metrics.js";
 import { structuralSignature } from "./goal-observation.js";
@@ -496,8 +496,8 @@ export function isDiff(text: string): boolean {
 function mergeDiff(previous: Snapshot | undefined, text: string): AXNode[] {
 	const changed: AXNode[] = [];
 	const removed = new Set<number>();
-	for (const line of text.split("\n")) {
-		const match = /^\s*([+~-])\s*(?:[-*]\s+)?(\[\d+\]\s*AX\w+.*)$/.exec(line);
+	for (const line of joinRows(text, /^\s*[+~-]\s*(?:[-*]\s+)?(?:\[\d+\]\s*)?AX\w+/)) {
+		const match = /^\s*([+~-])\s*(?:[-*]\s+)?(\[\d+\]\s*AX\w+[\s\S]*)$/.exec(line);
 		if (!match) continue;
 		const [node] = parseAX(match[2]);
 		if (!node || node.index === undefined) continue;
