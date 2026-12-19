@@ -2,18 +2,21 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Type, type Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import type { AXNode, Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import { callTool, type CuaResult } from "./client.js";
-import { isUnverified, knownOffSpace, markUnverified, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, snapshotToken, windowsFor } from "./windows.js";
-import { fallbackBlock, noteFallback, noteInput, sendBlock } from "./guards.js";
+import { isUnverified, knownOffSpace, markUnverified, onClear, readWindow, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, settleReads, snapshotOf, snapshotToken, wideElements, windowsFor, withSettled } from "./windows.js";
+import { fallbackBlock, noteFallback, noteInput, sendBlock, wouldSend } from "./guards.js";
+import { type Change, escalatable, forgetForeground, foregroundPolicy, learnedForeground, rememberForeground, rung, userIdle } from "./escalate.js";
 import { goalObservation, type GoalObservation } from "./goal-observation.js";
 import { maxCandidates, pickDecision } from "./decision.js";
 import { attachTimings, timed, withTimings } from "./metrics.js";
 import { callQuiet, runStepsQuiet } from "./pacing.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, selectorOf, shortlist, supportedFor } from "./decision-targets.js";
+import { stepLabel, type Progress } from "./progress.js";
 
 const text = Type.String({ minLength: 1 });
 const stepSchema = Type.Object({
@@ -150,9 +153,22 @@ async function fusedAction(goal: GoalObservation, token: string, options: { sign
 	return { content: [{ type: "text", text: "Driver completed one action." }], details, structuredContent: details };
 }
 
+export function otherTarget(listed: Selector | undefined, index: number | undefined, summary: unknown): string | undefined {
+	if (!listed || index === undefined || typeof summary !== "string") return;
+	const hit = new RegExp(`\\[${index}\\] (AX\\w+)(?: "([^"]*)")?`).exec(summary);
+	if (!hit) return;
+	const name = listed.title ?? listed.label ?? listed.identifier ?? "";
+	const got = hit[2]?.trim().toLowerCase() ?? "";
+	const want = name.trim().toLowerCase();
+	const sameName = !got || !want || got.includes(want) || want.includes(got);
+	if (hit[1] === listed.role && sameName) return;
+	return `⚠ The driver acted on [${index}] ${hit[1]}${hit[2] ? ` "${hit[2]}"` : ""}, but your last read listed [${index}] as ${listed.role} "${name}". The rows moved under that index, so this may have hit another control. It is treated as unverified: check the window title and the tree below before any further input, and do not type or send until they show the target you meant.`;
+}
+
 async function dispatch(name: string, wire: Args, options: { signal?: AbortSignal; timeout?: number }, args: Args = wire): Promise<CuaResult> {
 	const mutating = mutatingTools.has(name) && typeof wire.pid === "number";
 	const target = { windowId: typeof wire.window_id === "number" ? wire.window_id : undefined, index: typeof args.element_index === "number" ? args.element_index : undefined };
+	const listed = mutating && target.windowId !== undefined && target.index !== undefined ? recordedSelector(wire.pid as number, target.windowId, target.index) : undefined;
 	let result: CuaResult;
 	try {
 		result = name === "set_value" ? await callQuiet(wire, (sent) => callTool(name, sent, options)) : await callTool(name, wire, options);
@@ -164,11 +180,114 @@ async function dispatch(name: string, wire: Args, options: { signal?: AbortSigna
 	if (mutating && !result.isError) {
 		noteInput(name, args);
 		noteFallback(name, args, result.details);
-		if (isUnverified(result.details)) {
-			markUnverified(wire.pid as number, name, result.details.on_current_space === false || knownOffSpace(wire.pid as number), { ...target, details: result.details });
+		const moved = otherTarget(listed, target.index, result.details.summary);
+		if (isUnverified(result.details) || moved) {
+			markUnverified(wire.pid as number, name, result.details.on_current_space === false || knownOffSpace(wire.pid as number), { ...target, details: result.details, hold: moved ? true : result.details.effect === "suspected_noop" && canEscalate(name, args) ? false : undefined });
 		}
+		if (moved) result = withSettled({ ...result, details: { ...result.details, target_mismatch: moved } }, undefined, [moved]);
 	}
 	return result;
+}
+
+export const composite = new AsyncLocalStorage<true>();
+export interface Before { title?: string; signature?: string; loose?: string; listed?: Selector; offSpace: boolean }
+
+export function beforeOf(pid: unknown, window: unknown, index?: unknown): Before {
+	const snap = typeof pid === "number" && typeof window === "number" ? snapshotOf(pid, window) : undefined;
+	return { title: snap?.windowTitle, signature: snap?.signature, loose: snap?.loose, listed: typeof index === "number" ? snap?.selectors.get(index) : undefined, offSpace: typeof pid === "number" && knownOffSpace(pid) };
+}
+
+export function changeSince(before: Before, pid: number, window: number): Change {
+	const now = snapshotOf(pid, window);
+	if (!now) return "unknown";
+	if (now.windowTitle !== before.title) return "changed";
+	if (before.signature && !/^(?:changed|unknown):/.test(before.signature) && now.signature === before.signature) return "strict";
+	if (before.loose === undefined || now.loose === undefined) return "unknown";
+	return now.loose === before.loose ? "loose" : "changed";
+}
+
+export function liveIndex(pid: number, window: number, listed: Selector): number | undefined {
+	const name = listed.title ?? listed.label ?? listed.identifier;
+	const hits = [...(snapshotOf(pid, window)?.selectors ?? [])].filter(([, selector]) => selector.role === listed.role && (selector.title ?? selector.label ?? selector.identifier) === name);
+	return hits.length === 1 ? hits[0][0] : undefined;
+}
+
+export function canEscalate(name: string, args: Args): boolean {
+	return escalatable.has(name) && foregroundPolicy() !== "never" && args.delivery_mode !== "foreground" && args.x === undefined && args.y === undefined &&
+		typeof args.pid === "number" && typeof args.window_id === "number" && (name !== "click" || typeof args.element_index === "number") && !composite.getStore() && !wouldSend(name, args);
+}
+
+function routeRole(name: string, before: Before): string | undefined {
+	return before.listed?.role ?? (name === "click" ? undefined : "key");
+}
+
+function signalled(details: Record<string, unknown>): boolean {
+	const escalation = details.escalation as { target?: unknown } | undefined;
+	return details.effect === "suspected_noop" || escalation?.target === "foreground";
+}
+
+const askFirst = (name: string) => `Do not repeat the background ${name}: ask the user before one foreground ${name}.`;
+
+async function foregroundRung(name: string, result: CuaResult, read: CuaResult, args: Args, before: Before, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult | undefined> {
+	const pid = args.pid as number, window = args.window_id as number;
+	if (!canEscalate(name, args) || reconcileBlock(pid)) return;
+	const step = rung({ tool: name, policy: foregroundPolicy(), foreground: false, send: false, composite: false, signalled: signalled(result.details), change: changeSince(before, pid, window) });
+	if (step === "none") return;
+	const next: Args = { ...args, delivery_mode: "foreground" };
+	delete next.snapshot_id;
+	let on = "";
+	if (typeof args.element_index === "number") {
+		const index = before.listed && liveIndex(pid, window, before.listed);
+		if (!before.listed || index === undefined) return;
+		next.element_index = index;
+		on = ` on ${before.listed.role} "${before.listed.title ?? before.listed.label ?? before.listed.identifier}"`;
+	}
+	const unchanged = `The background ${name}${on} did not change the window (same title and controls).`;
+	if (step === "ask" || fallbackBlock(name, next)) return withSettled(result, read, [`${unchanged} ${askFirst(name)}`]);
+	if (!await userIdle(options.signal)) return withSettled(result, read, [`${unchanged} It was not repeated in the foreground because the user is using the keyboard or mouse. Tell the user, or try once more later; do not repeat the background ${name}.`]);
+	let wire: Args;
+	try {
+		({ wire } = wireArgs(next));
+	} catch {
+		return;
+	}
+	const second = await dispatch(name, wire, options, next);
+	const sent = `${unchanged} The user was idle, so it was sent once more in the foreground (the driver fronts the window, acts, then restores the app that was in front).`;
+	if (second.isError) {
+		const why = second.content.find((part) => part.type === "text");
+		return withSettled(result, read, [`${sent} That failed: ${why?.type === "text" ? why.text.slice(0, 300) : "driver error"}. Do not retry: tell the user.`]);
+	}
+	let after = await settleReads(pid, window, options.signal);
+	if (!after) {
+		await sleep(250, undefined, { signal: options.signal });
+		after = await readWindow(pid, window, options.signal, { query: snapshotOf(pid, window)?.query });
+	}
+	const change = changeSince(before, pid, window);
+	const worked = change === "changed";
+	if (worked) await rememberForeground(pid, name, routeRole(name, before), before.offSpace, options.signal);
+	const title = snapshotOf(pid, window)?.windowTitle;
+	const line = worked
+		? `${sent} The window changed${title && title !== before.title ? ` (title is now "${title}")` : ""}: check in the tree below that it is what you intended.`
+		: `${sent} The window still did not change. Do not try again: tell the user what you could not do.`;
+	return withSettled({ ...result, details: { ...result.details, escalated: { to: "foreground", changed: worked } } }, after, [line]);
+}
+
+async function settled(name: string, result: CuaResult, args: Args, before: Before, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
+	if (result.isError || typeof args.pid !== "number" || composite.getStore()) return result;
+	const pid = args.pid;
+	const window = typeof args.window_id === "number" ? args.window_id : undefined;
+	if (result.details.target_mismatch) {
+		const listedWindows = await callTool("list_windows", { pid }, { signal: options.signal }).catch(() => undefined);
+		const title = listedWindows && !listedWindows.isError ? windowsFor(listedWindows.details, pid).find((w) => w.window_id === window)?.title : undefined;
+		return withSettled(result, undefined, [title ? `Window title now: "${title}". Read the window before any further input.` : "Read the window before any further input."]);
+	}
+	const read = await settleReads(pid, window, options.signal);
+	const out = withSettled(result, read);
+	if (!read || read.isError || !isUnverified(result.details)) return out;
+	const escalated = await foregroundRung(name, result, read, args, before, options);
+	if (escalated) return escalated;
+	return result.details.effect === "suspected_noop" && canEscalate(name, args)
+		? withSettled(result, read, [`The driver reported that this ${name} probably did nothing. ${askFirst(name)}`]) : out;
 }
 
 export function inputBlock(name: string, args: Args): string | undefined {
@@ -194,7 +313,17 @@ export async function performAction(name: string, args: Args, options: { signal?
 			if (token !== goal.token) return actionError("AX snapshot changed before the approved goal action.");
 			if (token) return fusedAction(goal, token, options);
 		}
-		return dispatch(name, wire, options, args);
+		const before = beforeOf(args.pid, args.window_id, args.element_index);
+		const role = routeRole(name, before);
+		if (canEscalate(name, args) && foregroundPolicy() === "idle" && !fallbackBlock(name, { ...args, delivery_mode: "foreground" }) &&
+			await learnedForeground(args.pid as number, name, role, before.offSpace, options.signal) && await userIdle(options.signal)) {
+			const direct = { ...args, delivery_mode: "foreground" };
+			const first = await settled(name, await dispatch(name, wireArgs(direct).wire, options, direct), direct, before, options);
+			const still = !first.isError && isUnverified(first.details) && ["strict", "loose"].includes(changeSince(before, args.pid as number, args.window_id as number));
+			if (still) await forgetForeground(args.pid as number, name, role, before.offSpace, options.signal);
+			return withSettled(first, undefined, [`Sent in the foreground: a background ${name} on ${role === "key" ? "this app's window" : role} has not worked in this app before (~/.pi/cua-routes.json).${still ? " The window did not change this time either, so that route was dropped. Do not repeat it: tell the user." : ""}`]);
+		}
+		return settled(name, await dispatch(name, wire, options, args), args, before, options);
 	}
 	// An unsupported action must not turn a partial workflow into a reusable skill.
 	if (!active.error) {
@@ -325,12 +454,12 @@ async function smartTarget(pid: number, windowId: number, nodes: AXNode[], step:
 	return index;
 }
 
-export async function replay(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false): Promise<CuaResult> {
-	const { value, timings } = await withTimings(() => replayInner(path, params, delay, validate, signal, smart));
+export async function replay(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false, progress?: Progress): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => replayInner(path, params, delay, validate, signal, smart, progress));
 	return attachTimings(value, timings);
 }
 
-async function replayInner(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false): Promise<CuaResult> {
+async function replayInner(path: string, params: Record<string, string>, delay: number, validate: ValidateAction, signal?: AbortSignal, smart = false, progress?: Progress): Promise<CuaResult> {
 	if (recording) throw new Error("Stop the active recording before replay.");
 	const file = join(directory(path), "skill.json");
 	const skill: unknown = JSON.parse(await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -354,6 +483,7 @@ async function replayInner(path: string, params: Record<string, string>, delay: 
 		const step = steps[i];
 		signal?.throwIfAborted();
 		if (i && delay) await sleep(delay, undefined, { signal });
+		progress?.(`step ${i + 1}/${steps.length}: ${stepLabel(step.tool, {})}`);
 		try {
 			const { pid } = unique(running.filter((a) => a.bundle_id === step.bundle_id), step.bundle_id);
 			const titled = (list: Awaited<ReturnType<typeof windows>>) => list.filter((w) => !step.window_title || w.title === step.window_title);
@@ -378,6 +508,7 @@ async function replayInner(path: string, params: Record<string, string>, delay: 
 					run.push(run[run.length - 1] + 1);
 				}
 				if (run.length > 1) {
+					progress?.(`steps ${i + 1}-${i + run.length}/${steps.length}: set ${run.length} values`);
 					const { result: writeRead, nodes } = await scanWindow(pid, window_id, signal);
 					checkResult(writeRead);
 					const wireSteps: Args[] = run.map((index) => {
@@ -413,6 +544,7 @@ async function replayInner(path: string, params: Record<string, string>, delay: 
 				} catch (error) {
 					if (!smart) throw error;
 					if (++decisionAttempts > 5) throw new Error("Smart replay reached its decision limit.");
+					progress?.(`step ${i + 1}/${steps.length}: asking Zen to choose`);
 					args.element_index = await smartTarget(pid, window_id, nodes, step, signal);
 				}
 			} else if (step.tool === "cua_scroll") {

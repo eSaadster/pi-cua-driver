@@ -103,14 +103,15 @@ async function forms(dist, scenario, runs) {
 	const extension = (await import(pathToFileURL(join(dist, "extensions/cua-driver.js")).href)).default;
 	const tools = new Map();
 	extension({ registerTool: (t) => tools.set(t.name, t), registerCommand() {}, on() {} });
-	const run = (name, params) => tools.get(name).execute("perf", params, undefined, undefined, {});
+	let updates = 0;
+	const run = (name, params) => tools.get(name).execute("perf", params, undefined, () => { updates++; }, {});
 	const target = { pid: 1, window_id: 2 };
 	const samples = [];
 	let passed = 0;
 	for (let i = 0; i < runs; i++) {
 		written = {};
 		await run("cua_get_window_state", target);
-		const before = { held, rpcs };
+		const before = { held, rpcs, updates };
 		const t0 = performance.now();
 		let result;
 		if (scenario === "single set_value") {
@@ -124,10 +125,10 @@ async function forms(dist, scenario, runs) {
 		const ms = performance.now() - t0;
 		const expected = scenario === "single set_value" ? 1 : fields.length;
 		if (!result.isError && Object.keys(written).length === expected) passed++;
-		samples.push({ ms, held: held - before.held, rpcs: rpcs - before.rpcs });
+		samples.push({ ms, held: held - before.held, rpcs: rpcs - before.rpcs, updates: updates - before.updates });
 	}
 	const q = (k) => { const v = samples.map((s) => s[k]).sort((a, b) => a - b); return +v[Math.max(0, Math.ceil(v.length * 0.5) - 1)].toFixed(1); };
-	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms"), driver_wait_ms_p50: q("held"), rpcs: q("rpcs") }));
+	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms"), driver_wait_ms_p50: q("held"), rpcs: q("rpcs"), progress_updates: q("updates") }));
 	server.close();
 	await rm(dir, { recursive: true, force: true });
 	process.exit(0);
@@ -202,14 +203,15 @@ async function child(dist, fixtureName, zenMs, runs, ordered) {
 	const samples = [];
 	const stageSamples = new Map();
 	let passed = 0;
+	let updates = 0;
 	for (let i = 0; i < runs; i++) {
 		screen = 0; field = ""; readyAt = 0;
-		const before = { rpcs, reads, observes, zenCalls };
+		const before = { rpcs, reads, observes, zenCalls, updates };
 		const t0 = performance.now();
-		const result = await goal.execute("perf", { pid: 1, window_id: 2, goal: "Reach the fixture end", allow: fixture.allow, done: fixture.done, ...(ordered && { ordered: true }) }, undefined, undefined, {});
+		const result = await goal.execute("perf", { pid: 1, window_id: 2, goal: "Reach the fixture end", allow: fixture.allow, done: fixture.done, ...(ordered && { ordered: true }) }, undefined, () => { updates++; }, {});
 		const ms = performance.now() - t0;
 		if (result.details.status === "done") passed++;
-		samples.push({ ms, rpcs: rpcs - before.rpcs, reads: reads - before.reads, observes: observes - before.observes, zen: zenCalls - before.zenCalls });
+		samples.push({ ms, rpcs: rpcs - before.rpcs, reads: reads - before.reads, observes: observes - before.observes, zen: zenCalls - before.zenCalls, updates: updates - before.updates });
 		// Per-stage timings surfaced by the extension (rpc, parse, compact, decision, settle...).
 		const stages = result.details?.timings_ms?.stages ?? {};
 		for (const [stage, sample] of Object.entries(stages)) {
@@ -222,7 +224,7 @@ async function child(dist, fixtureName, zenMs, runs, ordered) {
 		values.sort((a, b) => a - b);
 		return [stage, +values[Math.max(0, Math.ceil(values.length * 0.5) - 1)].toFixed(2)];
 	}));
-	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms", 0.5), wall_ms_p95: q("ms", 0.95), rpcs: q("rpcs", 0.5), ax_reads: q("reads", 0.5) + q("observes", 0.5), zen_calls: q("zen", 0.5), stages_ms_p50: stages }));
+	console.log(JSON.stringify({ runs, passed, wall_ms_p50: q("ms", 0.5), wall_ms_p95: q("ms", 0.95), rpcs: q("rpcs", 0.5), ax_reads: q("reads", 0.5) + q("observes", 0.5), zen_calls: q("zen", 0.5), progress_updates: q("updates", 0.5), stages_ms_p50: stages }));
 	server.close();
 	await rm(dir, { recursive: true, force: true });
 	process.exit(0);

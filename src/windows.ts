@@ -1,8 +1,9 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { joinRows, axResult, compactAX, parseAX, type AXNode, type Selector } from "./ax.js";
+import { joinRows, axResult, compactAX, parseAX, queryMatcher, type AXNode, type Selector } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
 import { attachTimings, recordTiming, timedSync, withTimings } from "./metrics.js";
 import { structuralSignature } from "./goal-observation.js";
+import type { Progress } from "./progress.js";
 
 export interface WindowInfo {
 	window_id: number;
@@ -31,6 +32,7 @@ export interface Snapshot {
 	windowTitle?: string;
 	values: Map<number, string>;
 	seq: number;
+	loose?: string;
 }
 export type SnapshotRole = "live" | "recovery" | "observation";
 const snapshots = new Map<string, Snapshot>();
@@ -98,7 +100,7 @@ export function resolveToken(pid: number, windowId: number, index: number, expec
 export class StaleIndexError extends Error {}
 
 function rememberSnapshot(pid: number, windowId: number, result: CuaResult, nodes: AXNode[],
-	options: { query?: string; role?: SnapshotRole; signature: string; values?: Map<number, string> }): void {
+	options: { query?: string; role?: SnapshotRole; signature: string; values?: Map<number, string>; loose?: string }): void {
 	const key = `${pid}:${windowId}`;
 	const selectors = new Map<number, Selector>();
 	const indices = new Set<number>();
@@ -120,7 +122,7 @@ function rememberSnapshot(pid: number, windowId: number, result: CuaResult, node
 	snapshots.set(key, {
 		selectors, indices, snapshotId, query: options.query, role: options.role ?? "live",
 		uiTreeRevision: typeof ui_tree_revision === "number" ? ui_tree_revision : undefined,
-		signature: options.signature, values, seq: ++readSeq,
+		signature: options.signature, values, seq: ++readSeq, loose: options.loose,
 		windowTitle: typeof result.details.window_title === "string" ? result.details.window_title : undefined,
 	});
 }
@@ -138,6 +140,7 @@ interface Unverified {
 	lastQuery?: string;
 	reads: number;
 	stopped: boolean;
+	hold: boolean;
 }
 const unverified = new Map<number, Unverified>();
 const offSpacePids = new Set<number>();
@@ -164,6 +167,7 @@ export interface UnverifiedInput {
 	index?: number;
 	reason?: UnverifiedReason;
 	details?: Record<string, unknown>;
+	hold?: boolean;
 }
 
 export function markUnverified(pid: number, tool: string, _offSpace = false, input: UnverifiedInput = {}): void {
@@ -178,7 +182,7 @@ export function markUnverified(pid: number, tool: string, _offSpace = false, inp
 		detail = "The driver reported that the input probably did nothing (suspected_noop). Do not repeat it.";
 	}
 	unverified.set(pid, {
-		tool, at: Date.now(), reason, windowId, detail, reads: 0, stopped: false,
+		tool, at: Date.now(), reason, windowId, detail, reads: 0, stopped: false, hold: input.hold ?? reason !== "unverifiable",
 		target: index === undefined ? undefined : snap?.selectors.get(index), titleBefore: snap?.windowTitle,
 	});
 }
@@ -190,7 +194,7 @@ function reconciledNotes(pending: Unverified, how: string, title: string | undef
 	const target = pending.target;
 	if (target && rowRoles.has(target.role) && pending.titleBefore !== undefined && title === pending.titleBefore) {
 		const name = target.title ?? target.label ?? target.identifier;
-		notes.push(`Window title is unchanged ("${title}") after pressing ${target.role} "${name}": in web apps such as Slack an AX press on a sidebar row often only selects it. Treat the navigation as NOT done and do not press the row again. Ask the user before one fallback (a foreground or pixel click on the row, or the app's own navigation), then check the title.`);
+		notes.push(`Window title is unchanged ("${title}") after pressing ${target.role} "${name}": a press on a row can select it without opening it. Treat the navigation as NOT done and do not press the row again in the background.`);
 	}
 	return notes;
 }
@@ -230,6 +234,65 @@ export function reconcileBlock(pid: unknown): string | undefined {
 		? `The window is on another Space: read it again with since:"latest" at least 250 ms after the input; a read that shows no change reconciles it (at most ${maxOffSpaceReads} reads), or ask the user to bring it forward.`
 		: "Read the window (cua_get_window_state) and check whether it took effect.";
 	return `${head} ${how} Never repeat it blindly.`;
+}
+
+function lastWindow(pid: number): number | undefined {
+	let last: number | undefined;
+	for (const key of snapshots.keys()) if (key.startsWith(`${pid}:`)) last = Number(key.slice(key.indexOf(":") + 1));
+	return last;
+}
+
+export async function settleInput(pid: number, read: () => Promise<CuaResult>, pause: (ms: number) => Promise<void> | void): Promise<CuaResult | undefined> {
+	let last: CuaResult | undefined;
+	for (let reads = 0; reads < maxOffSpaceReads; reads++) {
+		const pending = unverified.get(pid);
+		if (!pending || pending.stopped) break;
+		await pause(last ? settleMs : Math.max(pending.at + settleMs - Date.now(), 0));
+		last = await read();
+		if (last.isError) break;
+	}
+	return last;
+}
+
+export async function settleReads(pid: number, windowId: number | undefined, signal?: AbortSignal, progress?: Progress): Promise<CuaResult | undefined> {
+	const pending = unverified.get(pid);
+	const window = windowId ?? pending?.windowId ?? lastWindow(pid);
+	if (!pending || pending.stopped || pending.hold || window === undefined) return;
+	const query = snapshots.get(`${pid}:${window}`)?.query;
+	let reads = 0;
+	const read = await settleInput(pid, () => {
+		reads++;
+		progress?.(`checking the window after ${pending.tool} (read ${reads})`);
+		return readWindow(pid, window, signal, { query });
+	}, (ms) => sleep(ms, undefined, { signal }));
+	if (!read) return;
+	const first = read.content.find((part) => part.type === "text");
+	const text = first?.type === "text" ? first.text : "";
+	if (read.isError) {
+		return { ...read, content: [{ type: "text", text: `The read after the ${pending.tool} failed: ${text}\nRead the window before any further input.` }] };
+	}
+	const note = unverified.has(pid)
+		? `ℹ Read ${reads} time(s) in this call; the ${pending.tool} is still not reconciled. Follow the note below.`
+		: `ℹ Read ${reads} time(s) in this call: the tree below is the window after the ${pending.tool}, and the next input is not blocked. Do not read again to reconcile; check in this tree that the input did what you intended.`;
+	return { ...read, content: [{ type: "text", text: `${note}\n${text}` }] };
+}
+
+const settledKeys = ["pid", "window_id", "snapshot_id", "ui_tree_revision", "on_current_space", "off_space_staleness", "query", "ax_role", "tree_markdown", "notes"];
+
+export function withSettled(result: CuaResult, read: CuaResult | undefined, lines: string[] = []): CuaResult {
+	if (!read && !lines.length) return result;
+	const first = result.content.find((part) => part.type === "text");
+	const own = first?.type === "text" ? first.text : "";
+	const tree = read?.content.find((part) => part.type === "text");
+	const details: Record<string, unknown> = { ...result.details };
+	if (read && !read.isError) {
+		for (const key of settledKeys) if (read.details[key] !== undefined) details[key] = read.details[key];
+		details.action_summary = own.slice(0, 400);
+	}
+	return {
+		...result, details, ...(result.structuredContent && { structuredContent: details }),
+		content: [{ type: "text", text: [own, ...lines, ...(tree?.type === "text" ? [tree.text] : [])].join("\n") }, ...result.content.filter((part) => part !== first)],
+	};
 }
 
 interface ReadOptions {
@@ -393,11 +456,13 @@ async function doScanWindow(pid: number, window_id: number, signal?: AbortSignal
 	const query = options.query?.trim() || undefined;
 	let since = options.since;
 	if (since === "latest") since = prior?.snapshotId && prior.query === query ? prior.snapshotId : undefined;
+	if (query) since = undefined;
 	const mode = options.mode ?? "ax";
+	const max_elements = options.max_elements ?? (query ? wideElements : undefined);
 	let result = await callTool("get_window_state", {
-		pid, window_id, capture_mode: mode, screenshot_out_file: options.image_out, query,
+		pid, window_id, capture_mode: mode, screenshot_out_file: options.image_out,
 		...(since !== undefined && { since }),
-		...(options.max_elements !== undefined && { max_elements: options.max_elements }),
+		...(max_elements !== undefined && { max_elements }),
 		...(options.max_depth !== undefined && { max_depth: options.max_depth }),
 		...(options.session !== undefined && { session: options.session }),
 	}, { signal, timeout: mode === "som" ? 30_000 : 15_000, raw: true });
@@ -440,6 +505,8 @@ export function normalizeRead(details: Record<string, unknown>, fallbackText = "
 	return { ...base, kind: "full", text };
 }
 
+export const wideElements = 2000;
+
 export function recordRead(pid: number, window_id: number, result: CuaResult, options: { query?: string; role?: SnapshotRole; since?: boolean; prior?: Snapshot }) {
 	const prior = options.prior ?? snapshots.get(`${pid}:${window_id}`);
 	const text = result.content.find((part) => part.type === "text")?.text ?? "";
@@ -449,6 +516,7 @@ export function recordRead(pid: number, window_id: number, result: CuaResult, op
 	let diff: string | undefined;
 	let signature: string;
 	let values: Map<number, string> | undefined;
+	let loose: string | undefined;
 	const notes: string[] = [];
 	if (read.kind === "full") {
 		const key = parsedKey(pid, window_id, id, read.text);
@@ -467,23 +535,45 @@ export function recordRead(pid: number, window_id: number, result: CuaResult, op
 			signature = parsed.signature;
 			rememberParsed(key, { text: read.text, ...parsed });
 		}
+		const matches = queryMatcher(options.query);
+		const kept = matches ? nodes.filter(matches) : nodes;
+		if (matches) signature = structuralSignature(kept);
+		loose = structuralSignature(kept.map((node) => ({ ...node, state: node.state.split(" ").filter((part) => !/^selected(?:=|$)/.test(part)).join(" ") })));
 	} else {
 		diff = read.text;
 		const sameBase = !!prior && (prior.snapshotId === undefined ? read.baseline === undefined : read.baseline === undefined || read.baseline === prior.snapshotId);
-		if (prior && sameBase && prior.query === options.query) {
+		const clash = prior && sameBase && prior.query === options.query ? movedFocus(prior, read.text) : undefined;
+		if (clash) {
+			nodes = mergeDiff(undefined, read.text);
+			signature = `unknown:${id}`;
+			notes.push(clash);
+		} else if (prior && sameBase && prior.query === options.query) {
 			nodes = mergeDiff(prior, read.text);
 			const reindexed = /^\s*reindexed:/m.test(read.text);
 			signature = read.kind === "no_change" && !reindexed ? prior.signature : `changed:${id}`;
 			if (!reindexed) values = new Map([...prior.values].filter(([index]) => nodes.some((node) => node.index === index)));
+			if (read.kind === "no_change" && !reindexed) loose = prior.loose;
 		} else {
 			nodes = mergeDiff(undefined, read.text);
 			signature = `unknown:${id}`;
 			notes.push(`This diff is against ${read.baseline ?? "an unknown snapshot"}, not the rows you last saw${prior?.snapshotId ? ` (${prior.snapshotId})` : ""}. Only rows it names are usable: read the window without since before acting on other indices.`);
 		}
 	}
-	rememberSnapshot(pid, window_id, result, nodes, { query: options.query, role: options.role, signature, values });
+	rememberSnapshot(pid, window_id, result, nodes, { query: options.query, role: options.role, signature, values, loose });
 	notes.push(...noteRead(pid, window_id, read, signature, options.query));
 	return { nodes, diff, notes };
+}
+
+function movedFocus(prior: Snapshot, text: string): string | undefined {
+	const focus = /focused element is \[(\d+)\] (AX\w+) "([^"]+)"/.exec(text);
+	if (!focus) return;
+	const index = Number(focus[1]);
+	const named = (selector: Selector | undefined) => selector?.role === focus[2] && (selector.title ?? selector.label) === focus[3];
+	if (named(prior.selectors.get(index))) return;
+	const elsewhere = [...prior.selectors].find(([at, selector]) => at !== index && named(selector))?.[0];
+	const here = prior.selectors.get(index);
+	if (elsewhere === undefined && !here) return;
+	return `The driver names [${index}] ${focus[2]} "${focus[3]}" as focused, but the rows carried from earlier reads list ${elsewhere === undefined ? `[${index}] as ${here!.role} "${here!.title ?? here!.label ?? here!.identifier}"` : `that control as [${elsewhere}]`}. The indices moved without a reindex notice, so the earlier rows are dropped: read the window without since before acting on an index.`;
 }
 
 // A diff read lists only changed rows (+ added, ~ changed, - removed), or "no change since".
@@ -554,13 +644,14 @@ function rank(w: WindowInfo): number {
 	return Number(!!w.title?.trim()) * 8 + Number(!!w.is_on_screen) * 4 + Number(w.on_current_space !== false) * 2 + Number(area > 40_000);
 }
 
-export async function launchWithAX(args: Record<string, unknown>, signal?: AbortSignal): Promise<CuaResult> {
-	const { value, timings } = await withTimings(() => launchWithAXInner(args, signal));
+export async function launchWithAX(args: Record<string, unknown>, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => launchWithAXInner(args, signal, progress));
 	return attachTimings(value, timings);
 }
 
-async function launchWithAXInner(args: Record<string, unknown>, signal?: AbortSignal): Promise<CuaResult> {
+async function launchWithAXInner(args: Record<string, unknown>, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
 	const { arguments: additional_arguments, ...rest } = args;
+	progress?.(`launching ${typeof args.bundle_id === "string" ? args.bundle_id : typeof args.name === "string" ? args.name : "app"}`);
 	const launch = await callTool("launch_app", { ...rest, additional_arguments }, { signal, timeout: 15_000 });
 	const pid = launch.details.pid;
 	if (launch.isError || typeof pid !== "number") return launch;
@@ -571,6 +662,7 @@ async function launchWithAXInner(args: Record<string, unknown>, signal?: AbortSi
 		for (const delay of [0, 30, 80, 150]) {
 			if (windows.length) break;
 			if (delay) await sleep(delay, undefined, { signal });
+			progress?.("waiting for the first window");
 			const listed = await callTool("list_windows", { pid }, { signal });
 			if (listed.isError) throw new Error(listed.content.find((part) => part.type === "text")?.text);
 			windows = windowsFor(listed.details, pid);
@@ -578,6 +670,7 @@ async function launchWithAXInner(args: Record<string, unknown>, signal?: AbortSi
 		const selected = [...windows].sort((a, b) => rank(b) - rank(a) || (b.z_index ?? 0) - (a.z_index ?? 0))[0];
 		if (!selected) throw new Error("No window available yet. Use cua_list_windows before acting.");
 		window_id = selected.window_id;
+		progress?.("reading window");
 		const ax = await getWindowAX(pid, window_id, signal);
 		if (ax.isError) throw new Error(ax.content.find((part) => part.type === "text")?.text);
 		// Keep the snapshot identity and Space metadata of the read, not only the launch reply.

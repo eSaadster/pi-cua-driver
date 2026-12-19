@@ -161,12 +161,14 @@ It rejects controls whose labels match credentials, submit, send, delete, paymen
 
 These rules come from a failed Slack DM run on cua-driver 0.76.7. That run made 75 tool calls; the extension refused 10 inputs, and the model fell back to the raw CLI and screenshots.
 
-- When the driver cannot confirm an input (`effect` `unverifiable`, `suspected_noop` or `partial`), the extension refuses the next input to that app until a read reconciles it. A read of a window on the current Space reconciles at once; cua-driver 0.76 omits `on_current_space` for such windows. For an off-Space window, two reads after the input must show the same structure, with indices ignored, the last at least 250 ms after the input. A `since` read that answers "no change" (0.76.7 sends it as `tree_diff` only) counts when its baseline was read after the input.
+- When the driver cannot confirm an input (`effect` `unverifiable`, `suspected_noop` or `partial`), the extension refuses the next input to that app until a read reconciles it. For a plain `unverifiable` result the input's own call takes those reads (at most 4, 250 ms apart) and returns the settled tree, so the model spends no turn on them; `suspected_noop`, `partial`, a lost reply and a failed read still wait for the model. A click whose driver summary names another role or label than the row the model chose is marked unverified and says so. A read of a window on the current Space reconciles at once; cua-driver 0.76 omits `on_current_space` for such windows. For an off-Space window, two reads after the input must show the same structure, with indices ignored, the last at least 250 ms after the input. A `since` read that answers "no change" (0.76.7 sends it as `tree_diff` only) counts when its baseline was read after the input.
 - After 4 off-Space reads without agreement, the refusal tells the model to stop and ask the user to bring the window forward. The block never lifts on a timer.
-- A reconciled input is not a successful one. The read says so, and when a press on a sidebar `AXRow` leaves the window title unchanged, it says the navigation did not happen.
+- A reconciled input is not a successful one. The read says so. When a background click, key or hotkey leaves the window unchanged, the same call sends it once more in the foreground if the user has been idle for 3 s (never a send, once per input), and reports whether the window changed. A `cua_run_steps` step whose `expect` fails with the window unchanged is re-sent the same way. `PI_CUA_FOREGROUND=ask` or `never` turns this off. Routes that needed the foreground are kept per app, control type and Space in `~/.pi/cua-routes.json`.
+- A `since` reply that names a control under another index than the carried rows drops those rows, so a stale index is refused before the click.
+- `query` is applied by the extension, not sent to the driver: the read walks up to 2000 elements and is filtered locally. The driver's own filter cut lines out of multi-line values, and its filtered snapshots refused indices from other reads.
 - `since:"latest"` is sent as the extension's own last snapshot of that window, so a diff merges onto the rows the model saw. A diff against another baseline (for example a CLI read) keeps only the rows it names.
 - The extension never presses Return itself. After one send in a composer (Return without Shift, or a Send button), another send there waits for a later read that shows the composer changed. A `cua_run_steps` call may contain one send.
-- A foreground or pixel click is a fallback the user must allow. One unconfirmed fallback click per target is allowed; the next is refused.
+- A foreground or pixel click the model sets itself is a fallback the user must allow. One unconfirmed fallback click per target is allowed; the next is refused.
 - Pi's bash tool may not run `cua-driver call`, except read-only calls such as `list_windows` or `get_config`. Set `PI_CUA_ALLOW_CLI=1` to allow it.
 
 ## Connection failures
@@ -180,15 +182,23 @@ If the connection drops after dispatch, the app may already have received the ac
 | Task | Tools |
 | --- | --- |
 | Find an app or window | `cua_launch_app`, `cua_list_apps`, `cua_list_windows` |
-| Read a window | `cua_get_accessibility_tree`, `cua_get_window_state`, `cua_screenshot`, `cua_zoom` |
+| Read a window | `cua_get_accessibility_tree`, `cua_get_window_state`, `cua_screenshot` |
 | Run a sequence | `cua_batch`, `cua_run_steps`, `cua_execute_goal` |
 | Verify a window outcome | `cua_verify_state` |
 | Click or scroll | `cua_click`, `cua_double_click`, `cua_right_click`, `cua_scroll` |
 | Enter text or send keys | `cua_set_value`, `cua_type_text`, `cua_type_text_chars`, `cua_press_key`, `cua_hotkey` |
-| Record or replay | `cua_set_recording`, `cua_get_recording_state`, `cua_replay_trajectory` |
+| Record or replay | `cua_set_recording`, `cua_replay_trajectory` |
+| Check permissions | `cua_check_permissions` |
+
+Every declared tool costs input tokens on every model request. These utility tools are registered only when Pi starts with `PI_CUA_ALL_TOOLS=1`:
+
+| Task | Tools |
+| --- | --- |
 | Control the cursor overlay | `cua_set_agent_cursor_enabled`, `cua_set_agent_cursor_motion`, `cua_get_agent_cursor_state`, `cua_move_cursor` |
-| Check the display | `cua_get_screen_size`, `cua_get_cursor_position` |
-| Check permissions or configure the driver | `cua_check_permissions`, `cua_get_config`, `cua_set_config` |
+| Check the display | `cua_get_screen_size`, `cua_get_cursor_position`, `cua_zoom` |
+| Configure the driver | `cua_get_config`, `cua_set_config`, `cua_get_recording_state` |
+
+`node scripts/verify/prompt-tokens.mjs [--session <pi session .jsonl>]` counts the tokens the extension adds to each request (tool declarations, prompt snippets, guidelines and the skill) and, for a session log, splits its first request by source.
 
 ## Development
 

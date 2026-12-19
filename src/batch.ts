@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { callTool, type CuaResult } from "./client.js";
 import { getWindowAX, isUnverified } from "./windows.js";
 import { attachTimings, withTimings } from "./metrics.js";
+import { stepLabel, type Progress } from "./progress.js";
 
 interface Batch {
 	pid?: number;
@@ -58,12 +59,12 @@ function input(batch: Batch, tool: string, args: Record<string, unknown>) {
 	return value;
 }
 
-export async function runBatch(batch: Batch, invoke: Invoke, signal?: AbortSignal, validate?: Validate): Promise<CuaResult> {
-	const { value, timings } = await withTimings(() => runBatchInner(batch, invoke, signal, validate));
+export async function runBatch(batch: Batch, invoke: Invoke, signal?: AbortSignal, validate?: Validate, progress?: Progress): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => runBatchInner(batch, invoke, signal, validate, progress));
 	return attachTimings(value, timings);
 }
 
-async function runBatchInner(batch: Batch, invoke: Invoke, signal?: AbortSignal, validate?: Validate): Promise<CuaResult> {
+async function runBatchInner(batch: Batch, invoke: Invoke, signal?: AbortSignal, validate?: Validate, progress?: Progress): Promise<CuaResult> {
 	const { actions, delay_ms = 0 } = batch;
 	// Validate every step before the first input, so a bad step 3 cannot leave steps 1-2 applied.
 	if (validate) {
@@ -84,6 +85,7 @@ async function runBatchInner(batch: Batch, invoke: Invoke, signal?: AbortSignal,
 		if (index && delay_ms) await sleep(delay_ms, undefined, { signal });
 		const { pid, windowId } = resolve(batch, args);
 		if (typeof pid === "number" && typeof windowId === "number") windows.set(pid, windowId);
+		progress?.(`step ${index + 1}/${actions.length}: ${stepLabel(tool, args, pid, windowId)}`);
 
 		let error: string | undefined;
 		let dispatched = true;
@@ -112,6 +114,7 @@ async function runBatchInner(batch: Batch, invoke: Invoke, signal?: AbortSignal,
 			return { content: [{ type: "text", text: `Step 1 (${tool}) failed before dispatch: ${error}\nNo action ran.` }], details, isError: true };
 		}
 		let context: string;
+		progress?.(`step ${index + 1}/${actions.length} ${unverified ? "unverified" : "failed"}: reading window`);
 		try {
 			const snapshot = await recoveryTree(pid, typeof pid === "number" ? windows.get(pid) : undefined, signal);
 			details.tree_markdown = snapshot.details.tree_markdown;

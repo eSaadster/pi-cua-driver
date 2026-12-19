@@ -6,6 +6,7 @@ import { pickDecision } from "./decision.js";
 import { goalObservation, settleGoalObservation, structuralSignature, type GoalObservation } from "./goal-observation.js";
 import { attachTimings, timed, timedSync, withTimings } from "./metrics.js";
 import { pickLocal } from "./prefilter.js";
+import { controlLabel, type Progress } from "./progress.js";
 import { scanWindow, snapshotToken } from "./windows.js";
 
 type Action = { target: Selector } & ({ action: "press" } | { action: "set_value"; value: string });
@@ -32,12 +33,12 @@ function visible(nodes: AXNode[], selector: Selector): AXNode | undefined {
 	return matches.length === 1 ? matches[0] : undefined;
 }
 
-export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSignal): Promise<CuaResult> {
-	const { value, timings } = await withTimings(() => executeGoalInner(goal, invoke, signal));
+export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
+	const { value, timings } = await withTimings(() => executeGoalInner(goal, invoke, signal, progress));
 	return attachTimings(value, timings);
 }
 
-async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal): Promise<CuaResult> {
+async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
 	// A role-only completion selector is valid when that role is unique in the window.
 	if (!goal.done.target.role || goal.allow.some(({ target }) => !named(target))) {
 		throw new Error("Each goal selector needs a role and a title, label or identifier.");
@@ -85,6 +86,7 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 	}
 
 	try {
+		progress?.("reading window");
 		await read();
 		while (!finished()) {
 			if (used.size >= max_steps) return result("stopped", "step limit reached");
@@ -116,6 +118,7 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 					source = "deterministic";
 				} else {
 					// Approved selectors and a brief intent are enough. Do not send values, screenshots or raw AX data.
+					progress?.(`step ${step}: asking Zen to choose`);
 					const state = JSON.stringify({ goal: goal.goal, completed: [...used].map((i) => ({ action: goal.allow[i].action, target: labelOf(goal.allow[i].target) })) });
 					choice = await timed("decision", () => pickDecision(state, "Which currently available, approved action advances the stated goal right now?", options, runSignal));
 					source = choice ? "jev" : "abstain";
@@ -129,6 +132,7 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 			if (source === "jev") {
 				// A diff against the snapshot the decision saw: the driver still
 				// re-reads the live tree, but only changed rows come back.
+				progress?.(`step ${step}: re-reading window`);
 				await read(true);
 				if (finished()) break;
 			}
@@ -140,6 +144,7 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 			const args = { pid, window_id, element_index, ...(value !== undefined && { value }) };
 			const observation: GoalObservation = { tool, pid, window_id, element_index, value, token: snapshotToken(pid, window_id, element_index) };
 			const before = observation.token ? structuralSignature(nodes) : undefined;
+			progress?.(`step ${step}: ${action.action === "press" ? "press" : "set"} ${controlLabel(action.target) ?? action.target.role}`);
 			attempted = true;
 			// invoke still runs Pi's nested policy. Only the actual child handler
 			// can consume this scoped observation and dispatch the fused action.
@@ -147,9 +152,15 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 			attempted = false;
 			used.add(i);
 			if (observation.nodes) nodes = observation.nodes;
-			else await read();
+			else {
+				progress?.(`step ${step}: reading window`);
+				await read();
+			}
 			const ready = () => finished() || (structuralSignature(nodes) !== before && availableOptions().length > 0);
-			if (observation.dispatched && !ready()) await settleGoalObservation(read, ready, runSignal);
+			if (observation.dispatched && !ready()) {
+				progress?.(`step ${step}: waiting for the window to settle`);
+				await settleGoalObservation(read, ready, runSignal);
+			}
 		}
 		return result("done");
 	} catch (error) {

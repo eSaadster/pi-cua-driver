@@ -124,8 +124,19 @@ export interface CompactOptions {
 	includeStaticText?: boolean;
 }
 
+export function queryMatcher(query: string | undefined): ((node: AXNode) => boolean) | undefined {
+	const needles = (query ?? "").toLowerCase().split("|").map((part) => part.trim()).filter(Boolean);
+	if (!needles.length) return;
+	return (node) => {
+		const body = render(node).toLowerCase();
+		return needles.some((needle) => body.includes(needle));
+	};
+}
+
 function renderCompact(nodes: AXNode[], query: string | undefined, allowStatic: boolean): string {
-	const needle = query?.trim().toLowerCase();
+	const matches = queryMatcher(query);
+	const needle = matches !== undefined;
+	const hit = (text: string) => !!matches && (query ?? "").toLowerCase().split("|").some((part) => part.trim() && text.toLowerCase().includes(part.trim()));
 	// Emitted ancestors (for indentation) and labelled containers not yet printed.
 	const ancestors: number[] = [];
 	const pending: AXNode[] = [];
@@ -158,17 +169,26 @@ function renderCompact(nodes: AXNode[], query: string | undefined, allowStatic: 
 		if (containers.has(role)) {
 			const name = title?.trim() || label?.trim();
 			const key = `${role}\0${name}`;
+			if (needle && node.index !== undefined && name && !windowTitles.has(name) && hit(render(node))) {
+				for (const container of pending.splice(0)) {
+					const shown = render(container);
+					if (!push(container, shown, hit(shown) ? maxWideRow : maxRow)) break;
+				}
+				if (full || !push(node, render(node), maxWideRow)) break;
+				scopes.push({ depth, key });
+				continue;
+			}
 			if (name && !windowTitles.has(name) && scopes.at(-1)?.key !== key) pending.push(node);
 			if (name) scopes.push({ depth, key });
 			continue;
 		}
 		if (role === "AXStaticText" ? (!allowStatic || !value?.trim()) : !controls.has(role)) continue;
 		const body = render(node);
-		if (needle && !body.toLowerCase().includes(needle)) continue;
+		if (needle && !hit(body)) continue;
 		// Print each still-open labelled container once, directly above its first emitted control.
 		for (const container of pending.splice(0)) {
 			const shown = render(container);
-			if (!push(container, shown, needle && shown.toLowerCase().includes(needle) ? maxWideRow : maxRow)) break;
+			if (!push(container, shown, needle && hit(shown) ? maxWideRow : maxRow)) break;
 		}
 		if (full || !push(node, body, needle || editable.has(role) ? maxWideRow : maxRow)) break;
 	}
@@ -230,7 +250,7 @@ export function snapshotHeader(fields: Record<string, unknown>): string {
 	}
 	const lines = [parts.join(" ")];
 	if (fields.on_current_space === false || typeof fields.off_space_staleness === "string") {
-		lines.push("⚠ Window is on another Space: this tree may lag the app. Confirm effects with a later read before acting again; an unchanged revision does not prove freshness.");
+		lines.push("⚠ Window is on another Space: this tree may lag the app. Confirm effects with a later read before acting again; an unchanged revision does not prove freshness. Input is still delivered there in the background: go on with the task, and ask the user to bring the window forward only when a read says Stop.");
 	}
 	return lines.join("\n");
 }

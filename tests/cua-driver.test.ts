@@ -13,6 +13,7 @@ import { callTool, getDaemonStatus, resetCliProbes, type CuaResult } from "../sr
 import * as slack from "./fixtures/slack-dm-0.76.7.js";
 import { closeDaemonConnection } from "../src/daemon.js";
 import { clearSnapshots } from "../src/windows.js";
+import { setIdleProbe } from "../src/escalate.js";
 
 const dir = await mkdtemp("/tmp/pi-cua-test-");
 const path = join(dir, "driver.sock");
@@ -20,7 +21,7 @@ const cli = join(dir, "cua-driver");
 interface TestTool {
 	name: string;
 	parameters: TSchema;
-	execute(id: string, args: object, signal: AbortSignal | undefined, update: undefined, ctx: object): Promise<CuaResult>;
+	execute(id: string, args: object, signal: AbortSignal | undefined, update: ((partial: CuaResult) => void) | undefined, ctx: object): Promise<CuaResult>;
 }
 const tools = new Map<string, TestTool>();
 type Handler = (event: object, ctx: object) => Promise<{ block?: boolean; reason?: string } | void> | void;
@@ -49,6 +50,7 @@ let lostFusedReply = false;
 let replies: Record<string, (args: Record<string, unknown>) => unknown> = {};
 let snapshotExtra: Record<string, unknown> = {};
 let lostRunSteps = false;
+let replyDelay: Record<string, number> = {};
 function snapshot() {
 	return { tree_markdown: currentTree, ...snapshotExtra, ...(tokenSnapshots && {
 		pid: currentPid, window_id: currentWindow, snapshot_id: `s${requests.length.toString(16).padStart(8, "0")}`, ui_tree_revision: requests.length,
@@ -83,6 +85,7 @@ const server = createServer((socket) => {
 		}
 		if (request.name === "get_window_state") beforeRead();
 		if (request.name === "get_window_state" && holdRead) await holdRead;
+		if (replyDelay[request.name]) await new Promise((resolve) => setTimeout(resolve, replyDelay[request.name]));
 		if (request.name === "start_recording") recordingDir = request.args.output_dir;
 		if (request.name === "stop_recording") recordingDir = undefined;
 		const windows = [{ pid: currentPid, window_id: currentWindow, title: "Form" }];
@@ -153,6 +156,9 @@ fi
 });
 
 beforeEach(() => {
+	process.env.PI_CUA_FOREGROUND = process.env.SUITE_FOREGROUND ?? "never";
+	const suiteIdle = process.env.SUITE_IDLE_MS;
+	setIdleProbe(suiteIdle ? async () => Number(suiteIdle) : undefined);
 	requests.length = 0;
 	setupRequests.length = 0;
 	currentPid = 100;
@@ -169,6 +175,7 @@ beforeEach(() => {
 	failedFusedStep = false;
 	lostFusedReply = false;
 	lostRunSteps = false;
+	replyDelay = {};
 	replies = {};
 	snapshotExtra = {};
 	clearSnapshots();
@@ -387,7 +394,8 @@ test("replay compiles consecutive field writes into one run_steps request on one
 
 test("query returns only matching controls and does not expose unpruned raw text", async () => {
 	const result = await execute("cua_get_accessibility_tree", { ...target, query: "Search" });
-	assert.equal(requests[0].args.query, "Search");
+	assert.equal(requests[0].args.query, undefined);
+	assert.equal(requests[0].args.max_elements, 2000);
 	assert.equal(result.details.tree_markdown, '[5] AXTextField "Café" (Search)');
 	assert.doesNotMatch(JSON.stringify(result), /AXButton|actions=/);
 });
@@ -880,28 +888,35 @@ test("replay sends a fresh snapshot token, never a raw index, on token drivers",
 	assert.match(String(click.args.element_token), /^s[0-9a-f]{8}:4$/);
 });
 
-test("an unverified input blocks the next input until a read reconciles it", async () => {
+test("an unverified input is read back in the same call, and blocks the next input when that read fails", async () => {
 	replies.type_text = () => ({ effect: "unverifiable", delivery: { mode: "background" } });
-	await execute("cua_type_text", { ...target, text: "Test User", element_index: 5 });
+	const typed = await execute("cua_type_text", { ...target, text: "Test User", element_index: 5 });
+	assert.match(textOf(typed), /"effect":"unverifiable"[\s\S]*Read 1 time\(s\) in this call[^\n]*next input is not blocked[\s\S]*\[5\] AXTextField "Café"/);
+	assert.deepEqual(requests.map((r) => r.name), ["type_text", "get_window_state"]);
+	assert.equal((await execute("cua_press_key", { pid: 100, key: "tab" })).isError, false);
+	await execute("cua_get_window_state", target);
+	failAt = requests.length + 2;
+	const unread = await execute("cua_type_text", { ...target, text: "Test User", element_index: 5 });
+	assert.match(textOf(unread), /The read after the type_text failed[\s\S]*Read the window before any further input/);
 	const blocked = await execute("cua_type_text", { ...target, text: "Test User", element_index: 5 });
 	assert.equal(blocked.isError, true);
 	assert.match(String(blocked.details.error), /previous type_text on pid 100 was not verified/);
-	assert.equal(requests.filter((r) => r.name === "type_text").length, 1);
+	assert.equal(requests.filter((r) => r.name === "type_text").length, 2);
 	await execute("cua_get_window_state", target);
 	replies.type_text = () => ({ ok: true });
 	await execute("cua_press_key", { pid: 100, key: "return" });
 	assert.equal(requests.at(-1)?.name, "press_key");
 });
 
-test("off-Space reconciliation needs two identical reads at least 250 ms after the input", async () => {
+test("off-Space reconciliation needs two identical reads at least 250 ms after the input, taken inside the input's own call", async () => {
 	snapshotExtra = { on_current_space: false, off_space_staleness: "other Space" };
 	await execute("cua_get_window_state", target);
 	replies.set_value = () => ({ committed: "unproven", effect: "unverifiable" });
-	await execute("cua_set_value", { ...target, element_index: 5, value: "Test User" });
-	await execute("cua_get_window_state", target);
-	assert.match(String((await execute("cua_click", { ...target, element_index: 4 })).details.error), /another Space/);
-	await new Promise((resolve) => setTimeout(resolve, 260));
-	await execute("cua_get_window_state", target);
+	const started = Date.now();
+	const written = await execute("cua_set_value", { ...target, element_index: 5, value: "Test User" });
+	assert.ok(Date.now() - started >= 500);
+	assert.match(textOf(written), /Read 2 time\(s\) in this call[\s\S]*reconciled by two matching off-Space reads/);
+	assert.deepEqual(requests.map((r) => r.name), ["get_window_state", "set_value", "get_window_state", "get_window_state"]);
 	const allowed = await execute("cua_click", { ...target, element_index: 4 });
 	assert.equal(allowed.isError, false);
 	assert.equal(requests.filter((r) => r.name === "set_value").length, 1);
@@ -939,6 +954,8 @@ test("cua_run_steps sends live tokens and checks, remembers the observation, and
 	requests.length = 0;
 	const stale = await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { element_index: 5 } }] });
 	assert.match(String(stale.details.error), /not in live snapshot s000000aa/);
+	const after = await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { role: "button", name: "Next" } }, { tool: "click", args: { element_index: 4 } }] });
+	assert.match(String(after.details.error), /Step 2 \(click\): its element_index is from the screen before step 1/);
 	assert.deepEqual(requests, []);
 });
 
@@ -973,6 +990,7 @@ test("X-run bug: cua_list_apps filters locally and never sends the filter the dr
 
 test("X-run bug: a passed expect on an unproven write is shown with what it observed, not as unverified", async () => {
 	tokenSnapshots = true;
+	currentTree = '- [5] AXTextArea "Post text" [actions=[press]]';
 	await execute("cua_get_accessibility_tree", target);
 	const observed = '[5] AXTextArea "Post text" value="pi-cua-driver: drive macOS apps via the accessibility tree, …"';
 	const reply = (ok: boolean) => ({ ok: true, steps: [{
@@ -988,51 +1006,338 @@ test("X-run bug: a passed expect on an unproven write is shown with what it obse
 	snapshotExtra = { on_current_space: false };
 	const offSpace = textOf(await execute("cua_run_steps", { ...target, steps: [step] }));
 	snapshotExtra = {};
-	assert.match(offSpace, /expect passed[\s\S]*not reconciled yet/);
+	assert.match(offSpace, /expect passed[\s\S]*Read 1 time\(s\) in this call[\s\S]*reconciled by two matching off-Space reads/);
 	await execute("cua_get_accessibility_tree", target);
 	replies.run_steps = () => reply(false);
 	const failed = textOf(await execute("cua_run_steps", { ...target, steps: [step] }));
 	assert.match(failed, /sent but not verified[\s\S]*step 1 expect FAILED/);
 });
 
-test("Slack replay: an absent Space flag is checked with list_windows, and the settled read flags the unchanged title", async () => {
+const xHome = [
+	'- [5] AXTextField "Address and search bar" = "x.com/home" [actions=[press]]',
+	'- AXGroup "Primary"',
+	'  - [27] AXLink "Home (New unread posts)" [actions=[press]]',
+	'  - [43] AXLink "Profile" [actions=[press]]',
+	'- [47] AXLink "Post" [actions=[press]]',
+].join("\n");
+const xProfile = [
+	'- [23] AXTextField "Address and search bar" = "x.com/ada" [actions=[press]]',
+	'- AXGroup "Primary"',
+	'  - [43] AXLink "Home (New unread posts)" [actions=[press]]',
+	'  - [59] AXLink "Profile" [actions=[press]]',
+	'- AXGroup "Profile timelines"',
+	'  - [83] AXRadioButton "Posts" [actions=[press]]',
+	'  - [88] AXRadioButton "Replies" [actions=[press]]',
+	'- AXGroup "Timeline: Ada’s posts"',
+	'  - [97] AXGroup "Pinned Ada @ada Oct 27 I shrank Islamabad into a tiny planet you can walk around in your browser"',
+	'    - AXGroup "2 replies, 3 reposts, 7 likes"',
+	'      - [113] AXPopUpButton "3 reposts. Reposted" [actions=[press]]',
+].join("\n");
+
+const xLoading = xProfile.split("\n").slice(0, 4).join("\n");
+
+function xDriver(performed: string[], observe = true) {
+	return (args: Record<string, unknown>) => {
+		const reported: Array<Record<string, unknown>> = [];
+		for (const [index, step] of (args.steps as Array<{ tool: string; args: Record<string, unknown>; expect?: Array<Record<string, unknown>> }>).entries()) {
+			const name = String(step.args.name);
+			if (currentTree === xLoading) currentTree = xProfile;
+			if (!new RegExp(`\\[\\d+\\] AX${step.args.role} "${name}"`, "i").test(currentTree)) {
+				reported.push({ index, tool: step.tool, ok: false, phase: "find", message: `no ${step.args.role} named "${name}" appeared within 3000 ms` });
+				break;
+			}
+			performed.push(`${step.tool} ${name}`);
+			if (name === "Profile") currentTree = xLoading;
+			const expect = (step.expect ?? []).map((check) => {
+				if (check.name === undefined) return { check: JSON.stringify(check), ok: currentTree.includes(String(check.value_contains)) };
+				if (currentTree === xLoading) currentTree = xProfile;
+				return { check: JSON.stringify(check), ok: new RegExp(`AX${check.role}[^\\n]*"${check.name}`, "i").test(currentTree) };
+			});
+			reported.push({ index, tool: step.tool, ok: expect.every((check) => check.ok), message: `Performed AXPress on [43] AXLink "${name}".`, expect });
+		}
+		return { ok: reported.every((step) => step.ok), executed: reported.length, steps: reported,
+			...(observe && { observation: { ok: true, state: { pid: 100, window_id: 200, snapshot_id: "s000000b0", tree_markdown: currentTree } } }) };
+	};
+}
+
+test("X-run 10:20: click Profile, wait for the pinned post and read it in one cua_run_steps call; the URL expect of 10:20:24 passed before the timeline loaded, and query Pinned showed no rows at 10:20:29 and 10:42:14", async () => {
+	tokenSnapshots = true;
+	const plans: Array<[Record<string, unknown>, boolean]> = [
+		[{ role: "textfield", value_contains: "x.com/ada" }, false],
+		[{ role: "group", name: "Pinned", timeout_ms: 8000 }, true],
+	];
+	for (const [check, shows] of plans) {
+		currentTree = xHome;
+		requests.length = 0;
+		const performed: string[] = [];
+		replies.run_steps = xDriver(performed);
+		const result = await execute("cua_run_steps", { ...target, steps: [
+			{ tool: "click", args: { role: "link", name: "Profile" }, expect: [check] },
+		], observe: { query: "Pinned" } });
+		assert.deepEqual(requests.map((r) => r.name), ["run_steps"]);
+		assert.deepEqual(requests[0].args.steps, [{ tool: "click", args: { pid: 100, window_id: 200, role: "link", name: "Profile", post_action_wait: "none" }, expect: [check] }]);
+		assert.deepEqual(requests[0].args.observe, { since: null, max_elements: 2000, include_screenshot: false });
+		assert.deepEqual(performed, ["click Profile"]);
+		assert.equal(result.isError, false);
+		assert.match(textOf(result), /^run_steps: 1\/1 steps ok\.\nstep 1 expect passed/);
+		assert.equal(textOf(result).split("\n").slice(2).join("\n"), `pid=100 window_id=200 snapshot=s000000b0 query=Pinned ax_role=observation\n${shows
+			? 'AXGroup "Timeline: Ada’s posts"\n  [97] AXGroup "Pinned Ada @ada Oct 27 I shrank Islamabad into a tiny planet you can walk around in your browser"'
+			: "(no matching AX controls)"}`);
+	}
+});
+
+test("X-run 10:20: a foreseen target missing from the opened page stops there, sends no later step and returns the fresh tree", async () => {
+	tokenSnapshots = true;
+	for (const observe of [true, false]) {
+		currentTree = xHome;
+		await execute("cua_get_accessibility_tree", target);
+		requests.length = 0;
+		const performed: string[] = [];
+		replies.run_steps = xDriver(performed, observe);
+		const result = await execute("cua_run_steps", { ...target, steps: [
+			{ tool: "click", args: { role: "link", name: "Profile" } },
+			{ tool: "click", args: { role: "radiobutton", name: "Highlights" } },
+			{ tool: "click", args: { role: "radiobutton", name: "Media" } },
+		] });
+		assert.deepEqual(performed, ["click Profile"]);
+		assert.deepEqual(requests.map((r) => r.name), observe ? ["run_steps"] : ["run_steps", "get_window_state"]);
+		assert.equal(result.isError, true);
+		assert.equal(result.details.failed_step, 2);
+		assert.match(textOf(result), /1\/3 steps ok; stopped at step 2 \(find\): no radiobutton named "Highlights"[\s\S]*Steps after step 2 were not run[\s\S]*\[83\] AXRadioButton "Posts"[\s\S]*\[97\] AXGroup "Pinned/);
+		assert.equal((await execute("cua_click", { ...target, element_index: 83 })).isError, false);
+	}
+});
+
+test("Slack replay: an absent Space flag is checked with list_windows, and the click's own reply flags the unchanged title", async () => {
+	process.env.PI_CUA_FOREGROUND = "never";
 	const reads: object[] = [slack.firstRead, slack.onRead("s00000562", 1797601647686570), slack.noChange("s00000563", "s00000562", 1797601647686570, "on")];
 	replies.get_window_state = () => reads.shift();
 	replies.click = () => slack.pressReply;
 	replies.list_windows = () => ({ windows: [slack.listedWindow] });
 	const first = await execute("cua_get_window_state", { ...target, query: "Alex" });
 	assert.match(textOf(first), /on_current_space=false/);
-	await execute("cua_click", { ...target, element_index: 118, snapshot_id: "s0000055f" });
-	assert.equal(lastRequest()?.args.element_token, "s0000055f:118");
-	assert.match(String((await execute("cua_click", { ...target, element_index: 118 })).details.error), /previous click on pid 100 was not verified/);
-	const unsettled = await execute("cua_get_window_state", { ...target, since: "latest" });
-	assert.equal(requests.at(-2)?.args.since, undefined);
-	assert.match(textOf(unsettled), /not reconciled yet \(off-Space read 1 of 4\)/);
-	await new Promise((resolve) => setTimeout(resolve, 260));
-	const settled = await execute("cua_get_window_state", { ...target, since: "latest" });
-	assert.equal(requests.at(-2)?.args.since, "s00000562");
-	assert.match(textOf(settled), /reconciled by two matching off-Space reads[^\n]*does not prove the click worked/);
-	assert.match(textOf(settled), /Window title is unchanged \("Build Team \(DM\)[^"]*"\) after pressing AXRow "Alex Doe \(active\)"[^\n]*do not press the row again/);
+	const pressed = textOf(await execute("cua_click", { ...target, element_index: 118, snapshot_id: "s0000055f" }));
+	assert.equal(requests.find((r) => r.name === "click")?.args.element_token, "s0000055f:118");
+	assert.match(pressed, /Read 2 time\(s\) in this call[\s\S]*reconciled by two matching off-Space reads[^\n]*does not prove the click worked/);
+	assert.match(pressed, /Window title is unchanged \("Build Team \(DM\)[^"]*"\) after pressing AXRow "Alex Doe \(active\)"[^\n]*do not press the row again/);
 	assert.deepEqual(requests.map((r) => r.name), ["get_window_state", "click", "get_window_state", "list_windows", "get_window_state", "list_windows"]);
+	assert.ok(requests.filter((r) => r.name === "get_window_state").every((r) => r.args.query === undefined && r.args.max_elements === 2000 && r.args.since === undefined));
 	assert.equal((await execute("cua_click", { ...target, element_index: 102 })).isError, false);
 });
 
+test("X-run 12:20 and Slack-run 13:03: a query read keeps a multi-line composer value whole and every index usable (13:02:55 refused index 37)", async () => {
+	tokenSnapshots = true;
+	currentTree = [
+		'- [30] AXButton "Reload" [actions=[press]]',
+		'- [37] AXStaticText = "Alex Doe"',
+		'- [85] AXTextArea "Post text" = "pi-cua-driver lets Pi drive macOS apps.',
+		'It reads the AX tree, fills forms in one batch. Recorded flows replay with no model call.',
+		'One Chrome snapshot: 12,585 → 1,068 tokens.',
+		'Case in point: this tweet." [actions=[press]]',
+	].join("\n");
+	const whole = '[85] AXTextArea "Post text" = "pi-cua-driver lets Pi drive macOS apps.\\nIt reads the AX tree, fills forms in one batch. Recorded flows replay with no model call.\\nOne Chrome snapshot: 12,585 → 1,068 tokens.\\nCase in point: this tweet."';
+	for (const query of ["Recorded flows", "pi-cua-driver", "Case in point", "tokens|nothing"]) {
+		const read = await execute("cua_get_accessibility_tree", { ...target, query });
+		assert.equal(read.details.tree_markdown, whole, query);
+		assert.equal(lastRequest()?.args.query, undefined);
+	}
+	assert.equal((await execute("cua_click", { ...target, element_index: 37 })).isError, false);
+	replies.run_steps = (args) => {
+		assert.deepEqual(args.observe, { since: null, max_elements: 2000, include_screenshot: false });
+		return { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } };
+	};
+	const stepped = textOf(await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { element_index: 30 } }], observe: { query: "Recorded flows" } }));
+	assert.ok(stepped.includes(whole));
+	assert.equal((await execute("cua_click", { ...target, element_index: 37 })).isError, false);
+});
+
+test("Slack-run 12:28: index 45 was listed as the 1:1 row, the driver acted on an unnamed static text and said confirmed; the group DM opened", async () => {
+	currentTree = '- [41] AXTextField = "Alex" (Channel or user name) [actions=[press]]\n- [45] AXRow (Alex Doe (away)) [actions=[press]]\n- [57] AXRow (Sam Roe, Alex Doe) [actions=[press]]';
+	await execute("cua_get_window_state", target);
+	replies.click = () => ({ delivery: { mode: "background" }, effect: "confirmed", evidence: [{ kind: "value_readback" }], route: "synthetic_events",
+		summary: '✅ Selected nearest AXRow for [45] AXStaticText ""; AX selection write was unavailable, so a coordinate click was delivered and confirmed by stable AXSelected read-back.' });
+	replies.list_windows = () => ({ windows: [{ pid: 100, window_id: 200, title: "Sam Roe, Alex Doe (DM) - Acme - Slack" }] });
+	const wrong = await execute("cua_click", { ...target, element_index: 45 });
+	assert.match(textOf(wrong), /"effect":"confirmed"[\s\S]*⚠ The driver acted on \[45\] AXStaticText, but your last read listed \[45\] as AXRow "Alex Doe \(away\)"[^\n]*do not type or send[\s\S]*Window title now: "Sam Roe, Alex Doe \(DM\) - Acme - Slack"/);
+	assert.match(String(wrong.details.target_mismatch), /acted on \[45\] AXStaticText/);
+	assert.deepEqual(requests.map((r) => r.name), ["get_window_state", "click", "list_windows"]);
+	assert.match(String((await execute("cua_type_text", { ...target, text: "hello" })).details.error), /previous click on pid 100 was not verified/);
+	await execute("cua_get_window_state", target);
+	requests.length = 0;
+	replies.click = () => ({ effect: "confirmed", summary: 'Performed AXPress on [45] AXRow "".' });
+	const right = await execute("cua_click", { ...target, element_index: 45 });
+	assert.doesNotMatch(textOf(right), /driver acted on/);
+	assert.deepEqual(requests.map((r) => r.name), ["click"]);
+	replies.run_steps = () => ({ ok: true, steps: [{ ok: true, message: 'Selected nearest AXRow for [45] AXStaticText "".' }], observation: { ok: true, state: snapshot() } });
+	const stepped = textOf(await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { element_index: 45 } }] }));
+	assert.match(stepped, /Step 1: ⚠ The driver acted on \[45\] AXStaticText/);
+	assert.match(String((await execute("cua_type_text", { ...target, text: "hello" })).details.error), /previous run_steps on pid 100 was not verified/);
+});
+
+test("Slack-run 12:29:05: a no-change reply that names the row under another index drops the carried indices, so index 45 is refused before any click", async () => {
+	tokenSnapshots = true;
+	currentTree = '- [124] AXRow (Alex Doe (away)) [actions=[press]]';
+	await execute("cua_get_window_state", { ...target, query: "Alex" });
+	const first = lastRequest();
+	replies.get_window_state = () => ({ pid: 100, window_id: 200, snapshot_id: "s0000002d", since: "s00000001", since_status: "diff",
+		tree_diff: 'since s00000001: 2 added, 0 changed, 0 removed.\n+ [41] AXTextField = "Alex" (Channel or user name) [actions=[press]]\n+ [45] AXRow (Alex Doe (away)) [actions=[press]]' });
+	assert.equal(first?.name, "get_window_state");
+	await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
+	replies.get_window_state = () => ({ pid: 100, window_id: 200, snapshot_id: "s0000002e", since: "s0000002d", since_status: "no_change",
+		tree_diff: 'no change since s0000002d; focused element is [34] AXRow "Alex Doe (away)". Rows and indices are as before; use snapshot_id s0000002e in element_tokens (s0000002e:N).' });
+	const read = textOf(await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" }));
+	assert.match(read, /driver names \[34\] AXRow "Alex Doe \(away\)" as focused, but the rows carried from earlier reads list that control as \[(?:45|124)\][^\n]*read the window without since/);
+	const refused = await execute("cua_click", { ...target, element_index: 45 });
+	assert.match(String(refused.details.error), /Index 45 is not in live snapshot s0000002e/);
+	assert.equal(requests.filter((r) => r.name === "click").length, 0);
+});
+
+test("Slack-runs 13:26 and 13:29: a background click that leaves the window unchanged is sent once more in the foreground when the user is idle, and the app's route is learned", async () => {
+	process.env.PI_CUA_FOREGROUND = "idle";
+	let idle = 10_000;
+	setIdleProbe(async () => idle);
+	const dm = "Alex Doe (DM) - Acme - Slack";
+	const noop = { delivery: { mode: "background" }, effect: "suspected_noop", escalation: { reason: "suspected_noop", target: "foreground" }, route: "accessibility", summary: 'Sent, but probably had no effect: Performed AXPress on [102] AXRow "".' };
+	let title = slack.title;
+	let n = 0x700;
+	let pressed = 0;
+	replies.get_window_state = () => {
+		const read = slack.onRead(sid(n++), 1 + pressed);
+		return { ...read, window_title: title, tree_markdown: pressed ? read.tree_markdown.replace("(Alex Doe (active)) [actions", "(Alex Doe (active)) [selected, actions") : read.tree_markdown };
+	};
+	replies.list_apps = () => ({ apps: [{ pid: 100, bundle_id: "com.example.chat" }] });
+	replies.click = (args) => {
+		pressed++;
+		if (args.delivery_mode !== "foreground") return noop;
+		title = dm;
+		return { delivery: { mode: "foreground" }, effect: "confirmed", summary: 'Performed AXPress on [102] AXRow "".' };
+	};
+	const clicks = () => requests.filter((r) => r.name === "click").map((r) => r.args.delivery_mode ?? "background");
+	await execute("cua_get_window_state", target);
+	const opened = await execute("cua_click", { ...target, element_index: 102 });
+	assert.deepEqual(clicks(), ["background", "foreground"]);
+	assert.match(textOf(opened), /background click on AXRow "Alex Doe \(active\)" did not change the window[^\n]*The user was idle, so it was sent once more in the foreground[^\n]*title is now "Alex Doe \(DM\) - Acme - Slack"/);
+	assert.deepEqual(opened.details.escalated, { to: "foreground", changed: true });
+	assert.deepEqual(JSON.parse(await readFile(join(dir, ".pi", "cua-routes.json"), "utf8")), { "com.example.chat|click|AXRow|current-space": { route: "foreground", wins: 1 } });
+	clearSnapshots();
+	requests.length = 0;
+	title = slack.title;
+	pressed = 0;
+	await execute("cua_get_window_state", target);
+	const direct = textOf(await execute("cua_click", { ...target, element_index: 102 }));
+	assert.deepEqual(clicks(), ["foreground"]);
+	assert.match(direct, /Sent in the foreground: a background click on AXRow has not worked in this app before/);
+	clearSnapshots();
+	requests.length = 0;
+	title = slack.title;
+	pressed = 0;
+	const works = replies.click;
+	replies.click = () => ({ delivery: { mode: "foreground" }, effect: "unverifiable", summary: "Sent, effect not verified." });
+	await execute("cua_get_window_state", target);
+	assert.match(textOf(await execute("cua_click", { ...target, element_index: 102 })), /did not change this time either, so that route was dropped/);
+	assert.deepEqual(JSON.parse(await readFile(join(dir, ".pi", "cua-routes.json"), "utf8")), {});
+	replies.click = works;
+	clearSnapshots();
+	requests.length = 0;
+	pressed = 0;
+	idle = 200;
+	await execute("cua_get_window_state", target);
+	const busy = textOf(await execute("cua_click", { ...target, element_index: 102 }));
+	assert.deepEqual(clicks(), ["background"]);
+	assert.match(busy, /not repeated in the foreground because the user is using the keyboard or mouse/);
+	for (const policy of ["ask", "never"]) {
+		process.env.PI_CUA_FOREGROUND = policy;
+		idle = 10_000;
+		clearSnapshots();
+		requests.length = 0;
+		pressed = 0;
+		await execute("cua_get_window_state", target);
+		const kept = await execute("cua_click", { ...target, element_index: 102 });
+		assert.deepEqual(clicks(), ["background"], policy);
+		if (policy === "ask") assert.match(textOf(kept), /ask the user before one foreground click/);
+	}
+});
+
+test("Slack-run 13:27:17: a key the driver says did not arrive is sent once in the foreground; a key with no such report is not", async () => {
+	process.env.PI_CUA_FOREGROUND = "idle";
+	setIdleProbe(async () => 10_000);
+	let n = 0x900;
+	let closed = false;
+	replies.get_window_state = () => ({ ...slack.onRead(sid(n++), 1), window_title: closed ? "Other - Slack" : slack.title });
+	replies.list_apps = () => ({ apps: [{ pid: 100, bundle_id: "com.example.chat" }] });
+	let hinted = true;
+	replies.press_key = (args) => {
+		if (args.delivery_mode === "foreground") closed = true;
+		return { delivery: { mode: args.delivery_mode ?? "background" }, effect: "unverifiable", ...(hinted && { escalation: { reason: "delivery_failed", target: "foreground" } }), summary: "Sent, effect not verified: Pressed escape on pid 100." };
+	};
+	const keys = () => requests.filter((r) => r.name === "press_key").map((r) => r.args.delivery_mode ?? "background");
+	await execute("cua_get_window_state", target);
+	const escaped = await execute("cua_press_key", { ...target, key: "escape" });
+	assert.deepEqual(keys(), ["background", "foreground"]);
+	assert.match(textOf(escaped), /background press_key did not change the window[^\n]*sent once more in the foreground[^\n]*title is now "Other - Slack"/);
+	await rm(join(dir, ".pi", "cua-routes.json"));
+	clearSnapshots();
+	requests.length = 0;
+	closed = false;
+	hinted = false;
+	await execute("cua_get_window_state", target);
+	await execute("cua_press_key", { ...target, key: "escape" });
+	assert.deepEqual(keys(), ["background"]);
+});
+
+test("a click that changed the window, or one on a send button, is never repeated in the foreground", async () => {
+	process.env.PI_CUA_FOREGROUND = "idle";
+	setIdleProbe(async () => 10_000);
+	currentTree = '- [4] AXButton "Go" [actions=[press]]\n- [9] AXButton "Send" [actions=[press]]';
+	replies.click = () => ({ effect: "unverifiable", summary: "Sent, effect not verified." });
+	await execute("cua_get_window_state", target);
+	afterAction = () => { currentTree = '- [4] AXButton "Go" [actions=[press]]\n- [9] AXButton "Send" [actions=[press]]\n- [12] AXButton "Done" [actions=[press]]'; };
+	await execute("cua_click", { ...target, element_index: 4 });
+	afterAction = () => {};
+	await execute("cua_get_window_state", target);
+	await execute("cua_click", { ...target, element_index: 9 });
+	assert.ok(requests.filter((r) => r.name === "click").every((r) => r.args.delivery_mode === undefined));
+});
+
+test("Slack-run 13:02:48: a failed expect with an unchanged window re-sends that step once in the foreground when the user is idle", async () => {
+	process.env.PI_CUA_FOREGROUND = "idle";
+	let idle = 10_000;
+	setIdleProbe(async () => idle);
+	let n = 0x800;
+	replies.get_window_state = () => slack.onRead(sid(n++), 1);
+	replies.list_apps = () => ({ apps: [{ pid: 100, bundle_id: "com.example.chat" }] });
+	const modes: unknown[] = [];
+	replies.run_steps = (args) => {
+		modes.push(args.delivery_mode ?? "background");
+		return args.delivery_mode === "foreground"
+			? { ok: true, steps: [{ ok: true, expect: [{ check: 'element "Message to Alex Doe" is shown', ok: true }] }], observation: { ok: true, state: slack.onRead(sid(n++), 2) } }
+			: { ok: false, steps: [{ code: "not_found", expect: [], index: 0, ok: false, phase: "expect", tool: "click", message: 'no element "Message to Alex Doe" in window 200; nearest: [102] AXRow "Alex Doe (active)" selected (checked for 7043 ms)' }], observation: { ok: true, state: slack.onRead(sid(n++), 1) } };
+	};
+	const step = { ...target, steps: [{ tool: "click", args: { element_index: 102 }, expect: [{ name: "Message to Alex Doe" }] }] };
+	await execute("cua_get_window_state", target);
+	const stepped = await execute("cua_run_steps", step);
+	assert.deepEqual(modes, ["background", "foreground"]);
+	assert.equal(stepped.isError, false);
+	assert.match(textOf(stepped), /stopped at step 1 \(expect\)[\s\S]*expectation was not met and the window did not change[^\n]*step 1 was sent once more in the foreground[\s\S]*run_steps: 1\/1 steps ok/);
+	modes.length = 0;
+	idle = 100;
+	clearSnapshots();
+	await execute("cua_get_window_state", target);
+	assert.match(textOf(await execute("cua_run_steps", step)), /not re-sent in the foreground because the user is using the keyboard or mouse/);
+	assert.deepEqual(modes, ["background"]);
+});
+
 test("off-Space: a 0.76.7 no_change reply (tree_diff only) settles the input, but not against the pre-input read", async () => {
+	process.env.PI_CUA_FOREGROUND = "never";
 	const reads: object[] = [slack.offRead("s00000563", 1), slack.noChange("s00000564", "s00000563", 1, "off"), slack.noChange("s00000565", "s00000564", 1, "off")];
 	replies.get_window_state = () => reads.shift();
 	replies.click = () => slack.pressReply;
 	await execute("cua_get_window_state", { ...target, query: "Alex" });
+	const pressed = textOf(await execute("cua_click", { ...target, element_index: 113 }));
+	assert.match(pressed, /Read 2 time\(s\) in this call[\s\S]*reconciled by two matching off-Space reads/);
+	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 3);
 	await execute("cua_click", { ...target, element_index: 113 });
-	await new Promise((resolve) => setTimeout(resolve, 260));
-	const early = await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
-	assert.equal(lastRequest()?.args.since, "s00000563");
-	assert.match(textOf(early), /not reconciled yet \(off-Space read 1 of 4\)/);
-	assert.match(String((await execute("cua_click", { ...target, element_index: 113 })).details.error), /another Space/);
-	const settled = await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
-	assert.equal(lastRequest()?.args.since, "s00000564");
-	assert.match(textOf(settled), /reconciled by two matching off-Space reads/);
-	await execute("cua_click", { ...target, element_index: 113 });
-	assert.equal(lastRequest()?.args.element_token, "s00000565:113");
+	assert.equal(requests.filter((r) => r.name === "click").at(-1)?.args.element_token, "s00000565:113");
 	assert.equal(requests.filter((r) => r.name === "click").length, 2);
 });
 
@@ -1045,11 +1350,9 @@ test("off-Space reads that never settle stop with guidance, never fail open, and
 	replies.get_window_state = () => reads.shift();
 	replies.click = () => slack.pressReply;
 	await execute("cua_get_window_state", { ...target, query: "Alex" });
-	await execute("cua_click", { ...target, element_index: 113 });
-	await new Promise((resolve) => setTimeout(resolve, 260));
-	let last: CuaResult | undefined;
-	for (let i = 0; i < 4; i++) last = await execute("cua_get_window_state", { ...target, query: "Alex" });
-	assert.match(textOf(last!), /Stop: 4 reads of this off-Space window/);
+	const pressed = textOf(await execute("cua_click", { ...target, element_index: 113 }));
+	assert.match(pressed, /Read 4 time\(s\) in this call; the click is still not reconciled[\s\S]*Stop: 4 reads of this off-Space window/);
+	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 5);
 	const stopped = String((await execute("cua_click", { ...target, element_index: 113 })).details.error);
 	assert.match(stopped, /Stop: 4 reads[\s\S]*Ask the user to bring the window forward[\s\S]*Do not route around this with the cua-driver CLI/);
 	await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1062,8 +1365,8 @@ test("off-Space reads that never settle stop with guidance, never fail open, and
 test("since:latest is pinned to the extension's snapshot; a diff against another session's read keeps no indices", async () => {
 	const reads: object[] = [slack.offRead("s00000563", 1), slack.noChange("s0000056f", "s0000056e", 1, "off")];
 	replies.get_window_state = () => reads.shift();
-	await execute("cua_get_window_state", { ...target, query: "Alex" });
-	const read = await execute("cua_get_window_state", { ...target, query: "Alex", since: "latest" });
+	await execute("cua_get_window_state", target);
+	const read = await execute("cua_get_window_state", { ...target, since: "latest" });
 	assert.equal(lastRequest()?.args.since, "s00000563");
 	assert.match(textOf(read), /against s0000056e, not the rows you last saw \(s00000563\)/);
 	assert.match(String((await execute("cua_click", { ...target, element_index: 113 })).details.error), /Index 113 is not in live snapshot s0000056f/);
@@ -1083,6 +1386,7 @@ test("a run_steps observation that is a 0.76.7 no_change reply is remembered, no
 });
 
 test("suspected_noop and partial typing block the next input with their own guidance", async () => {
+	process.env.PI_CUA_FOREGROUND = "never";
 	replies.click = () => ({ effect: "suspected_noop", escalation: { reason: "suspected_noop", target: "foreground" }, route: "accessibility" });
 	await execute("cua_click", { ...target, element_index: 4 });
 	assert.match(String((await execute("cua_click", { ...target, element_index: 4 })).details.error), /suspected_noop\)\. Do not repeat it/);
@@ -1113,6 +1417,27 @@ test("a composer gets one send until a later read shows it changed; Shift+Return
 	currentTree = composer();
 	await execute("cua_get_window_state", target);
 	assert.equal((await execute("cua_press_key", send)).isError, false);
+	requests.length = 0;
+	for (const name of ["Send now", "Sen", "now", "message", "Delete message"]) {
+		const byName = await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { role: "button", name } }] });
+		assert.match(String(byName.details.error), /Never address those by name/);
+	}
+	const planned = await execute("cua_run_steps", { ...target, steps: [{ tool: "set_value", args: { role: "textarea", name: "Message to Alex Doe", value: "Hey Alex" } }, { tool: "press_key", args: { key: "return" } }] });
+	assert.match(String(planned.details.error), /send cannot share a call with steps addressed by name/);
+	assert.deepEqual(requests, []);
+	clearSnapshots();
+	currentTree = composer();
+	await execute("cua_get_window_state", target);
+	currentTree = composer("Hey Alex");
+	assert.equal((await execute("cua_run_steps", { ...target, steps: [{ tool: "set_value", args: { role: "textarea", name: "Message to Alex Doe", value: "Hey Alex" } }] })).isError, false);
+	assert.equal((await execute("cua_press_key", { ...target, key: "return" })).isError, false);
+	assert.match(String((await execute("cua_press_key", { ...target, key: "return" })).details.error), /already made\. Read the window first/);
+	clearSnapshots();
+	currentTree = composer();
+	await execute("cua_get_window_state", target);
+	replies.run_steps = () => ({ ok: true, steps: [{ ok: true, message: 'Performed AXPress on [350] AXButton "Send now".' }], observation: { ok: true, state: snapshot() } });
+	assert.match(textOf(await execute("cua_run_steps", { ...target, steps: [{ tool: "click", args: { role: "button", name: "Alex" } }] })), /acted on AXButton "Send now", a sensitive control/);
+	assert.match(String((await execute("cua_click", { ...target, element_index: 339 })).details.error), /was not verified/);
 });
 
 test("concurrent identical reads join one in-flight AX walk and carry per-stage timings", async () => {
@@ -1179,6 +1504,96 @@ test("the package skill is pi-cua-driver, and session start warns about cua-driv
 
 
 // Keep last: it closes the mock daemon for the rest of the file.
+async function withAndWithoutUpdates(setup: () => Promise<void>, name: string, args: object) {
+	const tool = tools.get(name)!;
+	assert.ok(Value.Check(tool.parameters, args));
+	const runs = [];
+	for (const listen of [true, false]) {
+		clearSnapshots();
+		await setup();
+		requests.length = 0;
+		const updates: string[] = [];
+		const result = await tool.execute("test", args, undefined, listen ? (partial) => { updates.push(textOf(partial)); } : undefined, {});
+		const { timings_ms: _timings, ...details } = result.details;
+		runs.push({ updates, result, content: JSON.stringify(result.content), details: JSON.stringify(details), isError: result.isError, requests: JSON.stringify(requests) });
+	}
+	const [heard, silent] = runs;
+	assert.equal(heard.content, silent.content);
+	assert.equal(heard.details, silent.details);
+	assert.equal(heard.isError, silent.isError);
+	assert.equal(heard.requests, silent.requests);
+	assert.deepEqual(silent.updates, []);
+	return { updates: heard.updates, result: heard.result };
+}
+
+function assertInOrder(updates: string[], phases: string[]) {
+	let at = -1;
+	for (const update of updates) {
+		const next = phases.indexOf(update, at + 1);
+		assert.ok(next > at, `${JSON.stringify(update)} is not a later phase in ${JSON.stringify(updates)}`);
+		at = next;
+	}
+}
+
+test("X-run bug: a 3.2 s cua_launch_app and a 2.2 s cua_run_steps showed nothing until they returned", async () => {
+	replyDelay = { launch_app: 300 };
+	const { updates: launched, result: launch } = await withAndWithoutUpdates(async () => {}, "cua_launch_app", { name: "Test" });
+	assert.equal(launch.details.window_id, 200);
+	assertInOrder(launched, ["launching Test", "reading window"]);
+	assert.equal(launched[0], "launching Test");
+
+	replyDelay = { run_steps: 300 };
+	const steps = [{ tool: "set_value", args: { element_index: 5, value: "draft-secret" } }, { tool: "click", args: { element_index: 4 } }];
+	const { updates: ran, result: stepsResult } = await withAndWithoutUpdates(async () => { await execute("cua_get_accessibility_tree", target); }, "cua_run_steps", { ...target, steps });
+	assert.match(textOf(stepsResult), /^run_steps: 1\/2 steps ok/);
+	assert.equal(ran[0], "driver running 2 steps: set value Café, click Go");
+	assert.ok(ran.every((update) => !update.includes("draft-secret")));
+});
+
+test("the X-run silent pause, in a slow cua_batch: each step shows in order, never a typed value, and the result is unchanged", async () => {
+	const phases = ["step 1/3: click Go", "step 2/3: set value Café", "step 3/3: press key return"];
+	const read = async () => { await execute("cua_get_accessibility_tree", target); };
+	const { updates: slow, result: slowResult } = await withAndWithoutUpdates(read, "cua_batch", { ...batch, delay_ms: 300 });
+	assert.equal(textOf(slowResult), "Completed 3 actions.");
+	assertInOrder(slow, phases);
+	assert.ok(slow.length >= 2, JSON.stringify(slow));
+	assert.ok(slow.every((update) => !update.includes("hello")));
+	const { updates: fast, result: fastResult } = await withAndWithoutUpdates(read, "cua_batch", batch);
+	assert.equal(textOf(fastResult), "Completed 3 actions.");
+	assert.ok(fast.length <= 1, JSON.stringify(fast));
+});
+
+test("the X-run silent pause, in a cua_execute_goal waiting on Zen: that phase shows, never the field value, and the result is unchanged", async () => {
+	const allow = [
+		{ action: "press", target: { role: "AXLink", title: "Settings" } },
+		{ action: "press", target: { role: "AXTab", title: "General" } },
+		{ action: "set_value", target: { role: "AXTextField", label: "City" }, value: "Oslo" },
+	];
+	const done = { target: { role: "AXStaticText" }, value: "Saved Oslo" };
+	process.env.OPENCODE_API_KEY = "opencode-key";
+	zenReply = () => ({ usage: { cost: 0, opencode: { billing_source: "free" } }, answers: { pick: { type: "choice", choice: "a2", confidence: 1, probabilities: { a0: 0, a1: 0, a2: 1, none: 0 } } } });
+	afterAction = () => { currentTree = '[10] AXStaticText = "Saved Oslo"'; };
+	replyDelay = { get_window_state: 200, set_value: 300 };
+	const zenFetch = globalThis.fetch;
+	globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		return zenFetch(...args);
+	}) as typeof fetch;
+	try {
+		const { updates, result } = await withAndWithoutUpdates(async () => {
+			currentTree = '[3] AXLink "Settings"\n[8] AXTab "General"\n[9] AXTextField (City) = ""';
+		}, "cua_execute_goal", { ...target, goal: "Finish the form now", allow, done });
+		assertInOrder(updates, ["reading window", "step 1: asking Zen to choose", "step 1: re-reading window", "step 1: set City", "step 1: reading window"]);
+		assert.equal(result.details.status, "done", textOf(result));
+		assert.ok(updates.includes("step 1: asking Zen to choose"), JSON.stringify(updates));
+		assert.ok(updates.includes("step 1: set City"), JSON.stringify(updates));
+		assert.ok(updates.every((update) => !update.includes("Oslo")));
+		assert.equal(zen.length, 2);
+	} finally {
+		globalThis.fetch = zenFetch;
+	}
+});
+
 test("CLI fallback sends an explicit object if the socket is unavailable", async () => {
 	closeDaemonConnection();
 	server.close();

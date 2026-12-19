@@ -3,7 +3,8 @@ import { isDisabled, type AXNode, type Selector } from "./ax.js";
 export const navigationRoles = ["AXButton", "AXLink", "AXTab", "AXRadioButton", "AXPopUpButton", "AXDisclosureTriangle", "AXMenuItem"] as const;
 export const fieldRoles = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"] as const;
 
-const sensitive = /\b(?:password|passcode|secret|token|credential|otp|2fa|sign[ -]?in|log[ -]?in|authenticate|authorize|grant|allow|permit|install|download|export|delete|remove|erase|reset|wipe|trash|send|publish|submit|pay|purchase|buy|checkout|transfer|confirm|accept|approve|share|upload|deploy|merge|revoke|disable)\b/i;
+export const sensitiveTerms = ["password", "passcode", "secret", "token", "credential", "otp", "2fa", "sign in", "log in", "authenticate", "authorize", "grant", "allow", "permit", "install", "download", "export", "delete", "remove", "erase", "reset", "wipe", "trash", "send", "publish", "submit", "pay", "purchase", "buy", "checkout", "transfer", "confirm", "accept", "approve", "share", "upload", "deploy", "merge", "revoke", "disable"];
+const sensitive = new RegExp(`\\b(?:${sensitiveTerms.map((term) => term.replace(" ", "[ -]?")).join("|")})\\b`, "i");
 
 function words(text: string): string {
 	return text.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ");

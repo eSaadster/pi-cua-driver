@@ -20,12 +20,24 @@
 //      labelled evidence tree (only after a recovery read), names every
 //      superseded snapshot, and is idempotent.
 //
+//   R7 A foreground re-send is offered only for a click, key or hotkey that is
+//      not a send, was sent in the background outside a composite tool, and
+//      left the window unchanged: an identical tree, or one that differs only
+//      in selection and focus when the driver or a failed expectation says
+//      the input did not land. A key needs that report. The policy "never"
+//      offers nothing, "ask" never sends, and a foreground input is never
+//      followed by another.
+//
 //   R5 Skipping the post-action wait never sends an input twice: the argument
 //      is added only to a value write, a step with its own expect, or a step
 //      whose successor has a wait_for; a caller's own choice is kept; a resend
 //      happens only after the driver refused the added argument before any
 //      step ran, and carries the caller's original arguments; after any such
 //      refusal, no later request adds the argument again.
+//   R6 Reconciling inside the input's own call is the same rule as R1: the
+//      loop reads only while an input is unverified and not stopped, its first
+//      read is >= 250 ms after the input, it ends reconciled or stopped within
+//      4 reads, and the gate afterwards is the one R1's reference model gives.
 //
 // Usage: npm run build && node scripts/verify/model-check.mjs [depth] [deep R1 depth]
 import assert from "node:assert/strict";
@@ -203,15 +215,52 @@ try {
 }
 const r1Deep = { sequences: states, depth: DEEP, events: deep.length, ms: Math.round(performance.now() - deepStarted) };
 
+// ---------------------------------------------------------------- R6
+const settleReads = [
+	{ kind: "read", tree: "A", indices: [1, 2], space: "off" },
+	{ kind: "read", tree: "B", indices: [1, 2], space: "off" },
+	{ kind: "read", tree: "A", indices: [1, 2], space: "absent" },
+];
+let settles = 0;
+async function checkSettle(prefix, script) {
+	settles++;
+	windows.clearSnapshots();
+	now = 1_000;
+	const model = freshModel();
+	for (const event of prefix) apply(model, event);
+	const gate = { kind: "input", verified: false };
+	apply(model, gate);
+	const at = model.pending?.at;
+	let reads = 0;
+	await windows.settleInput(pid, async () => {
+		assert.ok(model.pending && !model.pending.stopped, "R6 read with nothing to reconcile");
+		assert.ok(now - model.pending.at >= 250, "R6 read before the input could settle");
+		apply(model, script[reads++ % script.length]);
+		return { content: [], details: {} };
+	}, (ms) => { now += ms; });
+	assert.ok(reads <= windows.maxOffSpaceReads, `R6 ${reads} reads`);
+	assert.ok(!model.pending || model.pending.stopped || model.pending.at !== at, "R6 ended unreconciled and not stopped");
+	apply(model, { kind: "input", verified: true });
+}
+const settlePrefixes = [[]];
+for (let d = 0; d < 3; d++) for (const p of settlePrefixes.filter((p) => p.length === d)) for (const e of deep) settlePrefixes.push([...p, e]);
+const settleScripts = settleReads.flatMap((a) => settleReads.flatMap((b) => settleReads.flatMap((c) => settleReads.map((d) => [a, b, c, d]))));
+try {
+	for (const prefix of settlePrefixes) for (const script of settleScripts) await checkSettle(prefix, script);
+} catch (error) {
+	console.error("Counterexample found (R6):", error.message);
+	process.exit(1);
+}
+
 // ---------------------------------------------------------------- R4
-const kinds = ["read", "queried", "recovery", "noise"];
+const kinds = ["read", "queried", "recovery", "noise", "action"];
 let contexts = 0;
 function message(kind, i) {
 	const id = `s${i.toString(16).padStart(8, "0")}`;
 	if (kind === "noise") return { role: "toolResult", toolName: "bash", toolCallId: `c${i}`, timestamp: i, isError: false, content: [{ type: "text", text: "x" }], details: {} };
 	const details = { pid, window_id: win, snapshot_id: id, tree_markdown: `[${i}] AXButton "T${i}"`,
 		ax_role: kind === "recovery" ? "recovery" : "live", ...(kind === "queried" && { query: "q" }) };
-	return { role: "toolResult", toolName: kind === "recovery" ? "cua_batch" : "cua_get_window_state", toolCallId: `c${i}`, timestamp: i,
+	return { role: "toolResult", toolName: kind === "recovery" ? "cua_batch" : kind === "action" ? "cua_click" : "cua_get_window_state", toolCallId: `c${i}`, timestamp: i,
 		isError: kind === "recovery", content: [{ type: "text", text: `pid=1 window_id=2 snapshot=${id}\n[${i}] AXButton "T${i}"` }], details };
 }
 function checkContext(seq) {
@@ -313,4 +362,24 @@ try {
 	console.error("Counterexample found (R5):", error.message);
 	process.exit(1);
 }
-console.log(JSON.stringify({ R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, R5: { call_sequences: pacings, max_length: 2 }, result: "no counterexample" }));
+const escalate = await import(new URL("../../dist/src/escalate.js", import.meta.url));
+let attempts = 0;
+try {
+	for (const tool of ["click", "press_key", "hotkey", "type_text", "set_value", "scroll", "double_click", "right_click", "drag"])
+		for (const policy of ["idle", "ask", "never"]) for (const foreground of [false, true]) for (const send of [false, true]) for (const composite of [false, true])
+			for (const signalled of [false, true]) for (const change of ["strict", "loose", "changed", "unknown"]) {
+				attempts++;
+				const attempt = { tool, policy, foreground, send, composite, signalled, change };
+				const got = escalate.rung(attempt);
+				const input = tool === "click" || tool === "press_key" || tool === "hotkey";
+				const still = change === "strict" || change === "loose" && signalled;
+				const offered = input && !send && !foreground && !composite && policy !== "never" && still && (tool === "click" || signalled);
+				assert.equal(got, offered ? policy : "none", `R7 ${JSON.stringify(attempt)} gave ${got}`);
+				if (got === "idle") assert.equal(escalate.rung({ ...attempt, foreground: true }), "none", "R7 second foreground input");
+				for (const after of ["changed", "unknown"]) assert.equal(escalate.rung({ ...attempt, change: after }), "none", "R7 re-send after a change");
+			}
+} catch (error) {
+	console.error("Counterexample found (R7):", error.message);
+	process.exit(1);
+}
+console.log(JSON.stringify({ R7: { attempts }, R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, R5: { call_sequences: pacings, max_length: 2 }, R6: { settle_runs: settles, read_scripts: settleScripts.length }, result: "no counterexample" }));

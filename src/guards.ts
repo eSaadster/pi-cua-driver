@@ -48,6 +48,10 @@ function sendTarget(tool: string, args: Args): Composer | undefined {
 	}
 }
 
+export function wouldSend(tool: string, args: Args): boolean {
+	return sendTarget(tool, args) !== undefined;
+}
+
 export function sendBlock(tool: string, args: Args): string | undefined {
 	const composer = sendTarget(tool, args);
 	const pid = args.pid as number;

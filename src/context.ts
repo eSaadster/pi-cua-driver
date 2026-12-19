@@ -1,6 +1,7 @@
 import type { ContextEvent } from "@mariozechner/pi-coding-agent";
 
 const snapshots = new Set(["cua_launch_app", "cua_get_accessibility_tree", "cua_get_window_state", "cua_batch", "cua_execute_goal", "cua_run_steps"]);
+const actions = new Set(["cua_click", "cua_right_click", "cua_double_click", "cua_type_text", "cua_type_text_chars", "cua_set_value", "cua_press_key", "cua_hotkey", "cua_scroll"]);
 const evidenceMarker = "[Evidence only:";
 
 type Message = ContextEvent["messages"][number];
@@ -22,16 +23,16 @@ export function compactContext({ messages }: ContextEvent) {
 	let copy: typeof messages | undefined;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
-		if (message.role !== "toolResult" || !snapshots.has(message.toolName)) continue;
+		if (message.role !== "toolResult" || !(snapshots.has(message.toolName) || actions.has(message.toolName))) continue;
 		const details = detailsOf(message);
-		const hasTree = typeof details.tree_markdown === "string" || message.content.some((block) =>
+		const hasTree = typeof details.tree_markdown === "string" || !actions.has(message.toolName) && message.content.some((block) =>
 			block.type === "text" && /(?:"tree_markdown"\s*:|Current AX tree:|Recovery read|\[\d+\] AX\w+|^window_id=\d+ pid=\d+ elements=\d+\b)/.test(block.text));
 		if (!hasTree) continue;
 		if (!live) {
 			live = details;
 			continue;
 		}
-		const { pid, window_id, bundle_id, completed, failed_step, tool, error, snapshot_id, query, ax_role } = details;
+		const { pid, window_id, bundle_id, completed, failed_step, tool, error, snapshot_id, query, ax_role, action_summary } = details;
 		const liveId = typeof live.snapshot_id === "string" ? live.snapshot_id : "the newest read";
 		if (!keptEvidence && live.ax_role === "recovery" && details.ax_role !== "recovery") {
 			keptEvidence = true;
@@ -43,7 +44,7 @@ export function compactContext({ messages }: ContextEvent) {
 			continue;
 		}
 		const ax = `Superseded snapshot${typeof snapshot_id === "string" ? ` ${snapshot_id}` : ""}: its indices are not live. Re-read before acting.`;
-		const summary = { pid, window_id, bundle_id, completed, failed_step, tool, error, snapshot_id, query, ax_role, ax };
+		const summary = { pid, window_id, bundle_id, completed, failed_step, tool, error, snapshot_id, query, ax_role, action_summary, ax };
 		copy ??= messages.slice();
 		copy[i] = {
 			...message,
