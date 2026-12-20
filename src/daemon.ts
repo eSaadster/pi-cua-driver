@@ -1,16 +1,27 @@
 import { Socket } from "node:net";
 
-// The daemon speaks newline-delimited JSON without request IDs. Keep one warm
-// connection, but give concurrent callers separate sockets so replies cannot cross.
-let idle: Socket | undefined;
+// The compatibility stream has no request IDs. Lease each socket exclusively
+// through its reply; retain a small warm set for parallel reads and captures.
+const idle: Socket[] = [];
+const maxIdle = 4;
 let idlePath: string | undefined;
+let generation = 0;
 const supportsIncludeScreenshot = new WeakSet<Socket>();
 
 export function closeDaemonConnection(): void {
-	if (idle) {
-		supportsIncludeScreenshot.delete(idle);
-		idle.destroy();
-		idle = undefined;
+	generation++;
+	for (const socket of idle.splice(0)) socket.destroy();
+}
+
+function acquire(path: string): Socket | undefined {
+	if (idlePath !== path) {
+		closeDaemonConnection();
+		idlePath = path;
+	}
+	while (idle.length) {
+		const socket = idle.pop()!;
+		if (!socket.destroyed && !socket.readableEnded && socket.writable) return socket.ref();
+		socket.destroy();
 	}
 }
 
@@ -21,10 +32,15 @@ export async function callDaemon(
 	{ signal, timeout = 30_000 }: { signal?: AbortSignal; timeout?: number } = {},
 ): Promise<unknown> {
 	signal?.throwIfAborted();
-	const request = JSON.stringify({ method: "call", name, args }) + "\n";
-	const cached = idlePath === path && idle && !idle.destroyed && !idle.readableEnded ? idle : undefined;
-	const socket = cached?.ref() ?? new Socket();
-	if (cached) idle = undefined;
+	const axOnly = name === "get_window_state" && args.capture_mode === "ax" &&
+		!args.screenshot_out_file && args.include_screenshot === undefined;
+	// Capture inputs before asynchronous setup. Only AX reads depend on the
+	// capability advertised by this socket's get_config reply.
+	const request = axOnly ? undefined : JSON.stringify({ method: "call", name, args }) + "\n";
+	if (axOnly) args = { ...args };
+	const cached = acquire(path);
+	const lease = generation;
+	const socket = cached ?? new Socket();
 
 	return new Promise((resolve, reject) => {
 		let sent = false;
@@ -90,14 +106,14 @@ export async function callDaemon(
 
 		function send() {
 			setup = undefined;
-			sent = true;
 			// Modern drivers ignore capture_mode for screenshot capture. Learn the
 			// explicit flag from the existing setup reply, even on the first call.
-			if (supportsIncludeScreenshot.has(socket) && name === "get_window_state" && args.capture_mode === "ax" &&
-				!args.screenshot_out_file && args.include_screenshot === undefined) {
-				socket.write(JSON.stringify({ method: "call", name, args: { ...args, include_screenshot: false } }) + "\n");
-			} else {
-				socket.write(request);
+			if (axOnly && supportsIncludeScreenshot.has(socket)) args.include_screenshot = false;
+			sent = true;
+			try {
+				socket.write(request ?? JSON.stringify({ method: "call", name, args }) + "\n");
+			} catch (error) {
+				fail(error);
 			}
 		}
 
@@ -107,7 +123,8 @@ export async function callDaemon(
 			chunks.push(chunk);
 			if (!chunk.includes(10)) return;
 			try {
-				const reply = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+				const data = chunks.length === 1 ? chunk : Buffer.concat(chunks, size);
+				const reply = JSON.parse(data.toString("utf8"));
 				if (setup) {
 					chunks.length = 0;
 					size = 0;
@@ -115,9 +132,8 @@ export async function callDaemon(
 				}
 				if (reply.ok !== true || !reply.result) throw new Error(reply.error ?? "Invalid cua-driver reply");
 				cleanup();
-				closeDaemonConnection();
-				idlePath = path;
-				idle = socket.unref();
+				if (lease === generation && idle.length < maxIdle) idle.push(socket.unref());
+				else socket.destroy();
 				resolve(reply.result);
 			} catch (error) {
 				fail(error);

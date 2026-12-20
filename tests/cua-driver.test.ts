@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import type { TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import extension from "../extensions/cua-driver.js";
-import { callTool, getDaemonStatus, resetCliProbes, type CuaResult } from "../src/client.js";
+import { callTool, getDaemonStatus, resetCliProbes, waitForDaemon, type CuaResult } from "../src/client.js";
 import * as slack from "./fixtures/slack-dm-0.76.7.js";
 import { closeDaemonConnection } from "../src/daemon.js";
 import { clearSnapshots } from "../src/windows.js";
@@ -225,6 +225,41 @@ test("batch shares a warm socket and dispatches ordered actions with matching sc
 		{ method: "call", name: "set_value", args: { ...target, element_index: 5, value: "hello", post_action_wait: "none" } },
 		{ method: "call", name: "press_key", args: { pid: 100, key: "return" } },
 	]);
+});
+
+test("startup stops probing on readiness and concurrent status probes share one process", async () => {
+	const status = getDaemonStatus();
+	assert.equal(getDaemonStatus(), status);
+	await status;
+	let calls = 0;
+	assert.equal(await waitForDaemon(async () => ({ running: ++calls === 2 })), true);
+	assert.equal(calls, 2);
+});
+
+test("parallel calls reuse four exclusive sockets without crossing replies or retaining overflow", async () => {
+	closeDaemonConnection();
+	const start = connections;
+	replyDelay.slow = 15;
+	const burst = async (names: string[]) => {
+		const results = await Promise.all(names.map((name) => callTool(name, {})));
+		assert.deepEqual(results.map(({ details }) => details.name), names);
+	};
+	await burst(["slow", "two", "three", "four", "five"]);
+	await burst(["slow", "two", "three", "four"]);
+	assert.equal(connections - start, 5);
+	assert.equal(setupRequests.length, 10);
+	await burst(["slow", "two", "three", "four", "five"]);
+	assert.equal(connections - start, 6);
+	closeDaemonConnection();
+});
+
+test("a reply arriving after shutdown cannot repopulate the pool", async () => {
+	closeDaemonConnection();
+	beforeRead = closeDaemonConnection;
+	const start = connections;
+	await callTool("get_window_state", target);
+	await callTool("one", {});
+	assert.equal(connections - start, 2);
 });
 
 test("a failed step stops the batch and returns a fresh AX-only tree", async () => {

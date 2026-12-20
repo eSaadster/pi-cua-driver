@@ -71,6 +71,7 @@ export async function resolveCliPath(): Promise<string> {
 // ---------------------------------------------------------------------------
 
 let daemonStatus: Promise<DaemonStatus> | undefined;
+let discovering: Promise<DaemonStatus> | undefined;
 let retryDiscoveryAt = 0;
 
 /** Use the daemon directly when available. Never retry an action after dispatch. */
@@ -212,9 +213,11 @@ export async function runCommand(
  * Check if the cua-driver daemon is running.
  */
 export function getDaemonStatus(): Promise<DaemonStatus> {
+	if (discovering) return discovering;
 	retryDiscoveryAt = Date.now() + 5_000;
-	daemonStatus = readDaemonStatus();
-	return daemonStatus;
+	discovering = readDaemonStatus().finally(() => { discovering = undefined; });
+	daemonStatus = discovering;
+	return discovering;
 }
 
 async function readDaemonStatus(): Promise<DaemonStatus> {
@@ -267,11 +270,19 @@ export async function ensureDaemonRunning(ctx: ExtensionContext): Promise<boolea
 		}
 	}
 
-	// Give daemon time to start
-	await new Promise((resolve) => setTimeout(resolve, 2000));
+	return waitForDaemon(getDaemonStatus);
+}
 
-	const newStatus = await getDaemonStatus();
-	return newStatus.running;
+// A background launch can return before the socket is bound. Stop as soon as
+// status confirms readiness, with a final check at the old two-second deadline.
+export async function waitForDaemon(probe: () => Promise<DaemonStatus>): Promise<boolean> {
+	const deadline = performance.now() + 2_000;
+	for (let delay = 25; ; delay = Math.min(delay * 2, 400)) {
+		if ((await probe()).running) return true;
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) return false;
+		await new Promise((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
+	}
 }
 
 /**

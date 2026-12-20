@@ -18,9 +18,11 @@ Run `/cua-run search {"city":"London"}` to replay a saved workflow in TypeScript
 
 AX-only reads skip screenshot capture on supported drivers, over the socket and through the CLI fallback. AX reads and `cua_run_steps` observations never pass an image to the model; only `cua_screenshot` and explicit `som`/`vision` modes do.
 
-On socket connect, the extension disables the default agent cursor and clears any action delays reported by the daemon. Driver 0.5.5 reports no such delays.
+On driver 0.81.1, Pi uses the existing local socket for AX tools and explicit screenshots. In local tests, `get_config` was faster over this socket than over a v1 `session_begin` control stream. Pi doesn’t subscribe to live frames or use the shared-memory video ring.
 
-In a local test, `get_screen_size` took a median of 0.32 ms over a warm socket and 45.99 ms through the CLI. The test ran 25 calls per method on driver 0.5.5. It measured driver calls only.
+Pi keeps up to four idle connections. Each call has its own connection until the reply arrives, so concurrent reads can finish in any order. Pi disables the default agent cursor and clears reported action delays when it opens a connection. It never retries a dispatched action after a lost reply.
+
+To time the local driver without GUI input, run `npm run build` and `node scripts/verify/socket-perf.mjs`. It reports median and p95 times for 100 warm `get_config` calls and 100 bursts of four parallel calls.
 
 The [live benchmark](scripts/bench/README.md) reports end-to-end time for Chrome goals and breaks out model time.
 
@@ -28,7 +30,7 @@ The [live benchmark](scripts/bench/README.md) reports end-to-end time for Chrome
 
 - **Local choice before Zen.** `cua_execute_goal` first runs a deterministic scorer over the approved option labels. When the goal fully names one label and no other option is close (including the more-specific `General Settings` over `General` case), it acts without a Zen request. Ambiguous or partial matches still go to Zen.
 - **Coalesced reads, cached parse.** Concurrent identical window reads join one in-flight driver request; a repeated read of the same `snapshot_id` reuses its parsed nodes/signature. Follow-up reads after a Zen decision and settle polls ask for `since:"latest"` diffs.
-- **Readiness polls instead of fixed sleeps.** Settle polling starts at 10 ms and backs off to 240 ms; launch window discovery retries at 0/30/80/150 ms.
+- **Readiness checks.** Pi checks daemon status immediately after launch instead of sleeping for two seconds. After a fused goal action, Pi checks for the next control at 10, 30, 70, 130, 210, 310, 430 and 550 ms. It skips checks that fall during an AX read and stops as soon as the control is ready.
 - **Compiled replay.** A recorded skill's consecutive `cua_set_value` steps on one window resolve from one fresh snapshot and run in one `run_steps` driver request. Replay also reuses app/window discovery across steps that cannot change it.
 - **Actionable AX view.** `cua_get_window_state` and `cua_get_accessibility_tree` accept `view:"actionable"`, optional `goal`, and `include_static_text`. Controls are listed first (goal-matching labels first) and static text is omitted unless requested or named by `query`; the default `full` view is unchanged.
 - **No blind post-action wait where a check replaces it.** On macOS the driver holds an action's reply for up to 300 ms (100 ms for an earlier step of `run_steps`) to report a window the action opened. The extension sends `post_action_wait:"none"` for every `cua_set_value`, for a `cua_run_steps` step that has its own `expect`, and for a step whose next step has a `wait_for`. A caller's own `post_action_wait` is kept, other actions keep the driver default, and the driver reports a window that opens later on the next action. If a driver refuses the argument, the call is sent once more without it and the argument is not added again in that session. `node scripts/verify/perf.mjs --forms --dist <old dist> --dist dist` compares the wait two builds ask for.
