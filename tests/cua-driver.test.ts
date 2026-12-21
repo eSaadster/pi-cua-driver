@@ -92,7 +92,7 @@ const server = createServer((socket) => {
 		const responses: Record<string, unknown> = {
 			get_config: config,
 			get_recording_state: { enabled: !!recordingDir, output_dir: recordingDir },
-			get_accessibility_tree: { apps: [{ bundle_id: "test.app", pid: currentPid }] },
+			list_apps: { apps: [{ bundle_id: "test.app", pid: currentPid }, { bundle_id: "not.running", pid: 0 }] },
 			launch_app: { pid: currentPid, windows: request.args.name === "Cold" ? [] : [{ window_id: 2, title: "", z_index: 99 }, ...windows] },
 			list_windows: { windows },
 			get_window_state: snapshot(),
@@ -390,7 +390,7 @@ test("recording captures pre-action selectors and /cua-run remaps changed IDs wi
 		{ pid: 101, window_id: 201, element_index: 64 },
 	]);
 	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 2);
-	assert.equal(requests.filter((r) => r.name === "get_accessibility_tree").length, 1);
+	assert.equal(requests.filter((r) => r.name === "list_apps").length, 1);
 	assert.ok(!requests.some((r) => r.name === "replay_trajectory"));
 	requests.length = 0;
 	await commands.get("cua-run")!("../search", ctx);
@@ -460,7 +460,7 @@ test("legacy replay is explicit and never sends recorded element indices", async
 	await writeFile(file, JSON.stringify({ tool: "press_key", arguments: { pid: 100, key: "return" } }));
 	await execute("cua_replay_trajectory", { path, legacy: true });
 	assert.deepEqual(requests.map(({ name, args }) => [name, args]), [
-		["replay_trajectory", { dir: path, delay_ms: 0, stop_on_error: true }],
+		["press_key", { pid: 100, key: "return" }],
 	]);
 });
 

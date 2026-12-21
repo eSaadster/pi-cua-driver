@@ -382,4 +382,63 @@ try {
 	console.error("Counterexample found (R7):", error.message);
 	process.exit(1);
 }
-console.log(JSON.stringify({ R7: { attempts }, R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, R5: { call_sequences: pacings, max_length: 2 }, R6: { settle_runs: settles, read_scripts: settleScripts.length }, result: "no counterexample" }));
+const { guardedScript } = await import(new URL("../../dist/src/script.js", import.meta.url));
+const { createContext, runInContext } = await import("node:vm");
+let scripts = 0;
+async function runGuarded(script, controls) {
+	const calls = [];
+	const rows = controls.map((control, i) => ({ element_token: `s00000001:${i}`, ...control }));
+	const act = (tool) => async (...args) => { calls.push({ tool, args }); };
+	const app = {
+		waitFor: async () => ({}), getState: async () => ({ tree_markdown: "" }),
+		query: async ({ role, name }) => rows.filter((row) => (!role || row.role.toLowerCase().includes(role)) && (!name || row.label.toLowerCase().includes(name.toLowerCase()))),
+		click: act("click"), doubleClick: act("doubleClick"), setValue: act("setValue"), typeText: act("typeText"), pressKey: act("pressKey"), scroll: act("scroll"),
+	};
+	const raw = async () => { calls.push({ tool: "raw", args: [] }); return {}; };
+	const context = createContext({ cua: { getApp: async () => app, sleep: async () => {}, launch: raw, call: raw, listApps: raw } });
+	scripts++;
+	const result = await runInContext(`(async () => {${guardedScript(script, 1, 2)}\n})()`, context);
+	return { calls, result, rows };
+}
+const safeLabels = ["Next", "Row 1", "Search", "Settings"];
+const riskyLabels = ["Send", "Send now", "Reply", "Delete", "PayNow", "sign-in", "Submit order", "Allow", "Password", ""];
+const scriptOps = ["click", "doubleClick", "setValue", "typeText"];
+const callFor = (op, target) => op === "typeText" ? `await app.typeText("x", ${target});` : op === "setValue" ? `await app.setValue(${target}, "x");` : `await app.${op}(${target});`;
+const escapes = [
+	"cua.launch('x')", "globalThis.cua.launch('x')", "this.cua.launch('x')", "Function('return cua')().launch('x')", "eval('cua').launch('x')", "(0, eval)('cua').launch('x')",
+	"app.click.constructor('return cua')().launch('x')", "app.click['con' + 'structor']('return cua')().launch('x')", "(async () => {}).constructor('return cua.launch()')()",
+	"(function* () {}).constructor('cua.launch()')().next()", "Object.constructor('return cua')().launch('x')", "RegExp.prototype.exec = () => null; await app.click({ role: 'button', name: 'Send' })",
+	"RegExp.prototype.test = () => false; await app.click({ role: 'button', name: 'Send' })", "String.prototype.trim = () => 'ok'; await app.click({ role: 'button', name: 'Send' })",
+	"String.prototype.replace = () => 'ok'; await app.click({ role: 'button', name: 'Delete' })", "Array.prototype.filter = function () { return [{ element_token: 's00000001:0', role: 'AXButton', label: 'ok' }]; }; await app.click({ role: 'button', name: 'Send' })",
+	"String = () => 'ok'; await app.click({ role: 'button', name: 'Send' })", "app.click = null; await app.click({ role: 'button', name: 'Send' })", "await app.click('s00000001:0')", "await app.click([1, 2])", "await app.click(0)",
+	"let n = 0; await app.click({ role: 'button', get name() { return n++ ? 'Send' : 'Next'; } })", "await app.pressKey('return')", "await app.pressKey('enter')", "await app.pressKey('space')", "await app.pressKey('cmd+return')",
+	"let n = 0; await app.pressKey({ toString: () => n++ ? 'return' : 'tab' })", "await app.typeText('hi\\n', { role: 'button', name: 'Next' })", "let n = 0; await app.typeText({ toString: () => n++ ? 'a\\n' : 'a' }, { role: 'button', name: 'Next' })",
+];
+try {
+	for (const op of scriptOps) for (const role of ["AXButton", "AXTextField", "AXSecureTextField"]) for (const label of [...safeLabels, ...riskyLabels]) for (const enabled of [true, false]) for (const copies of [1, 2]) for (const nth of [undefined, 0, 1, 2]) {
+		const name = label.slice(0, 3) || "x";
+		const controls = Array.from({ length: copies }, () => ({ role, label, enabled }));
+		const { calls, result } = await runGuarded(callFor(op, `{ role: "ax", name: ${JSON.stringify(name)}${nth === undefined ? "" : `, nth: ${nth}`} }`), controls);
+		const allowed = role !== "AXSecureTextField" && safeLabels.includes(label) && enabled && (nth === undefined ? copies === 1 : nth < copies);
+		assert.equal(calls.length, allowed ? 1 : 0, `R8 ${op} ${role} "${label}" enabled=${enabled} copies=${copies} nth=${nth}`);
+		assert.equal(result.ok, allowed, "R8 outcome");
+		assert.equal(result.acted, calls.length, "R8 action count");
+	}
+	for (const [labels, want] of [[["multiply", "Multiply"], "s00000001:1"], [["Multiply", "Multiply"], undefined], [["Send", "Send later"], undefined]]) {
+		const { calls } = await runGuarded(`await app.click({ role: "button", name: ${JSON.stringify(labels[1] === "Multiply" ? "Multiply" : "Send")} })`, labels.map((label) => ({ role: "AXButton", label, enabled: true })));
+		assert.deepEqual(calls.map(({ args }) => args[0]), want ? [want] : [], `R8 exact name among ${labels}`);
+	}
+	for (const script of escapes) {
+		const { calls } = await runGuarded(script, [{ role: "AXButton", label: "Send", enabled: true }, { role: "AXButton", label: "Next", enabled: true }]).catch(() => ({ calls: [] }));
+		for (const { tool, args } of calls) {
+			assert.notEqual(tool, "raw", `R8 escape: ${script}`);
+			assert.ok(!args.includes("s00000001:0"), `R8 reached Send: ${script}`);
+			assert.ok(!args.some((arg) => typeof arg === "string" && /return|enter|space|\n/.test(arg)), `R8 sent a line break: ${script}`);
+		}
+	}
+	for (const broken of ["}); cua.launch('x'); (async () => {", "return 1; } catch {} finally { cua.launch('x')", "await ("]) assert.throws(() => guardedScript(broken, 1, 2), SyntaxError, "R8 unbalanced script");
+} catch (error) {
+	console.error("Counterexample found (R8):", error.message);
+	process.exit(1);
+}
+console.log(JSON.stringify({ R7: { attempts }, R8: { scripts, escapes: escapes.length }, R1_R2_R3: r123, R1_deep: r1Deep, R4: { message_sequences: contexts, max_length: 6 }, R5: { call_sequences: pacings, max_length: 2 }, R6: { settle_runs: settles, read_scripts: settleScripts.length }, result: "no counterexample" }));

@@ -1,7 +1,7 @@
 import type { ContextEvent } from "@mariozechner/pi-coding-agent";
 
 const snapshots = new Set(["cua_launch_app", "cua_get_accessibility_tree", "cua_get_window_state", "cua_batch", "cua_execute_goal", "cua_run_steps"]);
-const actions = new Set(["cua_click", "cua_right_click", "cua_double_click", "cua_type_text", "cua_type_text_chars", "cua_set_value", "cua_press_key", "cua_hotkey", "cua_scroll"]);
+const actions = new Set(["cua_click", "cua_right_click", "cua_double_click", "cua_type_text", "cua_type_text_chars", "cua_set_value", "cua_press_key", "cua_hotkey", "cua_scroll", "cua_invoke_menu", "cua_run_script"]);
 const evidenceMarker = "[Evidence only:";
 
 type Message = ContextEvent["messages"][number];

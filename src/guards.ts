@@ -12,7 +12,7 @@ const typedComposer = new Map<number, Composer>();
 const lastSend = new Map<number, Sent>();
 const sendKey = /^(?:return|enter|kp_enter|keypad_enter)$/i;
 const softModifier = /^(?:shift|option|alt)$/i;
-const sendButton = /^(?:send|send now|send message|post|reply)$/i;
+export const sendButton = /^(?:send|send now|send message|post|reply)$/i;
 
 function composerAt(pid: number, windowId: unknown, index: unknown): Composer | undefined {
 	if (typeof windowId !== "number" || typeof index !== "number") return;

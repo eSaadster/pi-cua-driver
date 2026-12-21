@@ -12,6 +12,8 @@ import { maxCandidates } from "../src/decision.js";
 import { composite, discardRecording, performAction, replay, replayLegacy, runSkill, setRecording } from "../src/trajectory.js";
 import { cliBypass, shadowingSkills } from "../src/guards.js";
 import { reporting } from "../src/progress.js";
+import { agentScreen, closeAgentScreen, findText, invokeMenu } from "../src/native.js";
+import { runScript } from "../src/script.js";
 import { fileURLToPath } from "node:url";
 
 function ownSkillPath(): string | undefined {
@@ -174,6 +176,7 @@ const cuaClick = defineTool({
 		count: Type.Optional(Type.Number({ default: 1 })),
 		modifier: Type.Optional(Type.Array(Type.String(), { description: "cmd, shift, option, ctrl" })),
 		snapshot_id: OptionalSnapshotId,
+		capture_id: Type.Optional(Type.String({ description: "With x and y from cua_find_text" })),
 		delivery_mode: OptionalDelivery,
 		session: OptionalSession,
 	}),
@@ -680,6 +683,77 @@ const cuaVerifyState = defineTool({
 	},
 });
 
+const cuaInvokeMenu = defineTool({
+	name: "cua_invoke_menu",
+	label: "CUA Invoke Menu",
+	executionMode: "sequential",
+	description: "Run one app menu command by its exact path, then read the window. Waits for the user to be idle: the app may come forward for a moment.",
+	promptSnippet: "Run an app menu command by path, e.g. ['File','New Window']",
+	parameters: Type.Object({
+		pid: PidParam,
+		window_id: WindowIdParam,
+		path: Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { minItems: 2, maxItems: 16 }),
+		delivery_mode: OptionalDelivery,
+	}),
+	async execute(_id, params, signal, onUpdate) {
+		return reporting(onUpdate, (progress) => invokeMenu(params, signal, progress));
+	},
+});
+
+const cuaFindText = defineTool({
+	name: "cua_find_text",
+	label: "CUA Find Text",
+	description: "Recognise on-screen text and its click point, without sending an image. Only for text missing from the AX tree.",
+	promptSnippet: "Locate canvas text the AX tree does not have",
+	parameters: Type.Object({
+		pid: PidParam,
+		window_id: WindowIdParam,
+		query: Type.Optional(Type.String({ description: "Case-insensitive; a|b for either" })),
+	}),
+	async execute(_id, params, signal) {
+		return findText(params, signal);
+	},
+});
+
+const cuaAgentScreen = defineTool({
+	name: "cua_agent_screen",
+	label: "CUA Agent Screen",
+	executionMode: "sequential",
+	description: "move: put a window on a virtual display off the user's screens. close: remove it and return the windows.",
+	promptSnippet: "Work on a window off the user's screen",
+	promptGuidelines: [
+		"Use cua_agent_screen only when the user agrees to it. Close it when the task ends, also on failure.",
+	],
+	parameters: Type.Object({
+		action: Type.Union([Type.Literal("move"), Type.Literal("close")]),
+		pid: OptionalPid,
+		window_id: OptionalWindowId,
+	}),
+	async execute(_id, params, signal) {
+		return agentScreen(params, signal);
+	},
+});
+
+const cuaRunScript = defineTool({
+	name: "cua_run_script",
+	label: "CUA Run Script",
+	executionMode: "sequential",
+	description: "Run JavaScript (an async function body) against one window in one call, for loops and branches. API: app.query({role?,name?,text?}), app.waitFor({role?,name?,text?,gone?,value?,timeout_ms?}), app.read({query?}), app.click(t), app.doubleClick(t), app.setValue(t,value), app.typeText(text,t), app.pressKey(key), app.scroll(t,direction,amount?), sleep(ms); t is {role,name,nth?}, nth from 0. All are async. Return a small JSON value.",
+	promptSnippet: "Loop or branch over one window's controls in one call",
+	promptGuidelines: [
+		"Use cua_run_script when the steps need a loop or a branch; cua_run_steps for a fixed list. Sends, Return and sensitive controls are refused inside a script.",
+	],
+	parameters: Type.Object({
+		pid: PidParam,
+		window_id: WindowIdParam,
+		script: Type.String({ minLength: 1, maxLength: 20_000 }),
+		timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 120_000, description: "Default 30000" })),
+	}),
+	async execute(_id, params, signal, onUpdate) {
+		return reporting(onUpdate, (progress) => runScript(params, signal, progress));
+	},
+});
+
 const SelectorParam = Type.Object({
 	role: Type.String({ minLength: 1, maxLength: 40 }),
 	title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
@@ -730,6 +804,10 @@ const coreTools = [
 	cuaRunSteps,
 	cuaVerifyState,
 	cuaExecuteGoal,
+	cuaRunScript,
+	cuaInvokeMenu,
+	cuaFindText,
+	cuaAgentScreen,
 	cuaLaunchApp,
 	cuaListApps,
 	cuaListWindows,
@@ -873,6 +951,7 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 		} catch (error) {
 			ctx.ui.notify(`Check the CUA recorder: ${error}`, "warning");
 		}
+		await closeAgentScreen().catch((error) => ctx.ui.notify(`Check the agent screen: ${error}`, "warning"));
 		// Release our connection without stopping the shared daemon.
 		clearSnapshots();
 		closeDaemonConnection();

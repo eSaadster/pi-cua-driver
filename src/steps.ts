@@ -1,6 +1,6 @@
 import { axResult, compactAX } from "./ax.js";
 import { callTool, type CuaResult } from "./client.js";
-import { noteFallback, noteInput } from "./guards.js";
+import { noteFallback, noteInput, sendButton } from "./guards.js";
 import { blockedTarget, sensitiveTerms } from "./decision-targets.js";
 import { attachTimings, recordTiming, withTimings } from "./metrics.js";
 import { runStepsQuiet } from "./pacing.js";
@@ -36,7 +36,7 @@ function flatLine(text: string): string {
 	return text.replace(/\r?\n/g, "\\n");
 }
 
-function unsupported(result: CuaResult, tool: string): CuaResult | undefined {
+export function unsupported(result: CuaResult, tool: string): CuaResult | undefined {
 	const text = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
 	if (result.isError && /unknown tool|no such tool|tool not found|not a known tool|unsupported tool/i.test(text)) {
 		return error(`This cua-driver does not support ${tool}. Update cua-driver (0.76 or newer), or use cua_batch and cua_get_window_state.`, { dispatched: false });
@@ -212,7 +212,6 @@ async function runStepsInner(params: RunSteps, signal?: AbortSignal, progress?: 
 }
 
 const sendKey = /^(?:return|enter|kp_enter|keypad_enter)$/i;
-const sendButton = /^(?:send|send now|send message|post|reply)$/i;
 
 function isSend(steps: Step[], stepArgs: Args[], i: number): boolean {
 	const { tool } = steps[i];

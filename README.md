@@ -173,6 +173,17 @@ These rules come from a failed Slack DM run on cua-driver 0.76.7. That run made 
 - A foreground or pixel click the model sets itself is a fallback the user must allow. One unconfirmed fallback click per target is allowed; the next is refused.
 - Pi's bash tool may not run `cua-driver call`, except read-only calls such as `list_windows` or `get_config`. Set `PI_CUA_ALLOW_CLI=1` to allow it.
 
+## Menus, scripts, on-screen text and the agent screen
+
+These tools need a driver that offers the matching native tool (tested against the tool contracts of cua-driver 0.81.1). On an older driver they say so and nothing runs.
+
+- `cua_invoke_menu` runs one menu command by path and returns the window's tree. The app can come forward for a moment, so the call waits until the user has been idle for 3 s and is refused if they are busy. With `PI_CUA_FOREGROUND=ask` or `never` it needs `delivery_mode:"foreground"`. Commands named Send, Post, Publish or Submit are refused.
+- `cua_run_script` runs JavaScript in the driver's sandbox against one window. The extension replaces the driver's API with a smaller one: controls are addressed by role and name, each match is checked before input, and sends, Return, line breaks and sensitive controls are refused. The model check covers these rules.
+- `cua_find_text` returns recognised text with click points and sends no image to the model. It needs cua-driver's optional perception extension, whose icon model is AGPL-3.0. The extension never installs it.
+- `cua_agent_screen` moves a window to a virtual display and returns it on `close` or when the Pi session ends.
+- `cua_launch_app` with a web URL waits for that page, up to 5 s, before it returns the tree. After a redirect to another site it returns within about 2 s.
+- A read that the driver cut short says so, because a control missing from it may still exist.
+
 ## Connection failures
 
 The extension finds the Unix socket through `cua-driver status` and connects to `cua-driver serve`. If it cannot connect, it uses `cua-driver call`, passing only the flags that this CLI lists in `cua-driver call --help` (0.76 rejects `--raw` and `--compact`).
@@ -185,7 +196,10 @@ If the connection drops after dispatch, the app may already have received the ac
 | --- | --- |
 | Find an app or window | `cua_launch_app`, `cua_list_apps`, `cua_list_windows` |
 | Read a window | `cua_get_accessibility_tree`, `cua_get_window_state`, `cua_screenshot` |
-| Run a sequence | `cua_batch`, `cua_run_steps`, `cua_execute_goal` |
+| Run a sequence | `cua_batch`, `cua_run_steps`, `cua_execute_goal`, `cua_run_script` |
+| Run a menu command | `cua_invoke_menu` |
+| Find text missing from the AX tree | `cua_find_text` |
+| Work off the user's screen | `cua_agent_screen` |
 | Verify a window outcome | `cua_verify_state` |
 | Click or scroll | `cua_click`, `cua_double_click`, `cua_right_click`, `cua_scroll` |
 | Enter text or send keys | `cua_set_value`, `cua_type_text`, `cua_type_text_chars`, `cua_press_key`, `cua_hotkey` |
@@ -204,7 +218,7 @@ Every declared tool costs input tokens on every model request. These utility too
 
 ## Development
 
-Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against a mock daemon and CLI. The tests do not control real apps. Regression fixtures with cua-driver 0.76.7 reply shapes are in `tests/fixtures/`. `npm run verify` runs the bounded model check of the input rules (`scripts/verify/model-check.mjs`) and loads the extension through Pi's own loader.
+Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against a mock daemon and CLI. The tests do not control real apps. Regression fixtures with cua-driver 0.76.7 reply shapes are in `tests/fixtures/`. `npm run verify` runs the bounded model check of the input rules (`scripts/verify/model-check.mjs`) and loads the extension through Pi's own loader. It also runs `scripts/verify/driver-tools.mjs`, which replays the failures these tools fix against a scripted driver; pass it another build's `dist` to compare.
 
 ## License
 

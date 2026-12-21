@@ -53,10 +53,10 @@ function directory(path: string): string {
 }
 
 async function apps(signal?: AbortSignal) {
-	// The native desktop snapshot reports running apps without scanning every installed bundle.
-	const result = await callTool("get_accessibility_tree", {}, { signal, raw: true });
+	const result = await callTool("list_apps", {}, { signal, raw: true });
 	checkResult(result);
-	return (result.details.apps as Array<{ pid: number; bundle_id: string }>).filter((app) => app.pid > 0);
+	const listed = Array.isArray(result.details.apps) ? result.details.apps as Array<{ pid: number; bundle_id: string }> : [];
+	return [...new Map(listed.filter((app) => app.pid > 0 && app.bundle_id).map((app) => [app.pid, app])).values()];
 }
 
 async function windows(pid: number, signal?: AbortSignal) {
@@ -421,17 +421,35 @@ function prepare(step: Step, params: Record<string, string>, unused: Set<string>
 
 // Older native recordings lack pre-action targets. Only allow explicitly reviewed,
 // non-indexed legacy actions; never pass stale indices to the native replay tool.
-export async function replayLegacy(path: string, delay: number, validate: ValidateAction, signal?: AbortSignal) {
+export async function replayLegacy(path: string, delay: number, validate: ValidateAction, signal?: AbortSignal): Promise<CuaResult> {
 	if (recording) throw new Error("Stop the active recording before replay.");
 	const dir = directory(path);
-	const turns = (await readdir(dir)).filter((name) => name.startsWith("turn-"));
+	const turns = (await readdir(dir)).filter((name) => name.startsWith("turn-")).sort();
+	const actions: Array<{ tool: string; args: Args }> = [];
 	if (!turns.length) throw new Error("No recorded turns found.");
 	for (const turn of turns) {
 		const action = JSON.parse(await readFile(join(dir, turn, "action.json"), "utf8"));
 		if (!action.arguments || "element_index" in action.arguments) throw new Error("Re-record indexed actions to create skill.json.");
-		validate(`cua_${action.tool ?? action.name}`, action.arguments);
+		const tool = String(action.tool ?? action.name);
+		validate(`cua_${tool}`, action.arguments);
+		actions.push({ tool, args: action.arguments });
 	}
-	return callTool("replay_trajectory", { dir, delay_ms: delay, stop_on_error: true }, { signal, timeout: 120_000 });
+	for (const [i, { tool, args }] of actions.entries()) {
+		signal?.throwIfAborted();
+		if (i && delay) await sleep(delay, undefined, { signal });
+		let result: CuaResult;
+		try {
+			result = await callTool(tool, args, { signal, timeout: 60_000 });
+		} catch (error) {
+			throw new Error(`Legacy replay stopped at step ${i + 1} of ${actions.length} (${tool}): ${error instanceof Error ? error.message : error}. That step may have run: check the window before retrying.`);
+		}
+		if (result.isError) {
+			const part = result.content.find((item) => item.type === "text");
+			throw new Error(`Legacy replay stopped at step ${i + 1} of ${actions.length} (${tool}): ${part?.type === "text" ? part.text : "driver error"}. ${i} steps ran before it.`);
+		}
+	}
+	const details = { completed: actions.length };
+	return { content: [{ type: "text", text: `Replayed ${actions.length} recorded actions. Check the window: legacy replay does not verify its result.` }], details, structuredContent: details };
 }
 
 async function smartTarget(pid: number, windowId: number, nodes: AXNode[], step: Step, signal?: AbortSignal): Promise<number> {

@@ -4,6 +4,7 @@ import { callTool, type CuaResult } from "./client.js";
 import { attachTimings, recordTiming, timedSync, withTimings } from "./metrics.js";
 import { structuralSignature } from "./goal-observation.js";
 import type { Progress } from "./progress.js";
+import { pageHosts, pageState } from "./page.js";
 
 export interface WindowInfo {
 	window_id: number;
@@ -561,7 +562,16 @@ export function recordRead(pid: number, window_id: number, result: CuaResult, op
 	}
 	rememberSnapshot(pid, window_id, result, nodes, { query: options.query, role: options.role, signature, values, loose });
 	notes.push(...noteRead(pid, window_id, read, signature, options.query));
+	const cut = truncationNote(result.details, options.query);
+	if (cut) notes.push(cut);
 	return { nodes, diff, notes };
+}
+
+export function truncationNote(details: Record<string, unknown>, query?: string): string | undefined {
+	if (details.truncated !== true) return;
+	const head = "The driver stopped before the end of this window, so a control missing below may still exist.";
+	if (details.truncation_reason === "timeout" || details.truncation_reason === "app_unresponsive") return `${head} The app answered too slowly: read again.`;
+	return `${head} ${query ? "Narrow the query, or scroll the target into view and read again." : `Read with query to search up to ${wideElements} elements.`}`;
 }
 
 function movedFocus(prior: Snapshot, text: string): string | undefined {
@@ -611,7 +621,10 @@ export async function readWindow(pid: number, window_id: number, signal?: AbortS
 }
 
 async function readWindowInner(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<CuaResult> {
-	const { result, nodes, diff, notes } = await scanWindow(pid, window_id, signal, options);
+	return present(pid, window_id, await scanWindow(pid, window_id, signal, options), options);
+}
+
+function present(pid: number, window_id: number, { result, nodes, diff, notes }: ScanResult, options: ReadOptions): CuaResult {
 	if (result.isError) return result;
 	const query = options.query?.trim() || undefined;
 	// A diff read is already a short change list; show it as the driver sent it.
@@ -620,6 +633,26 @@ async function readWindowInner(pid: number, window_id: number, signal?: AbortSig
 	recordTiming("compact", performance.now() - at);
 	const out = axResult(result, body, { pid, window_id, query, ax_role: options.role ?? "live" });
 	return withNotes(out, notes);
+}
+
+const pageGraceMs = 1_500;
+const pageBudgetMs = 5_000;
+
+async function readPage(pid: number, window_id: number, hosts: string[], signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
+	const started = performance.now();
+	let last: string | undefined;
+	for (let wait = 100; ; wait = Math.min(wait * 1.5, 400)) {
+		const scan = await scanWindow(pid, window_id, signal);
+		const state = scan.result.isError ? "ready" : pageState(scan.nodes, hosts);
+		const signature = structuralSignature(scan.nodes);
+		const elapsed = performance.now() - started;
+		const past = elapsed >= pageGraceMs;
+		if (state === "ready" || past && (state === "none" || state === "elsewhere" && signature === last)) return present(pid, window_id, scan, {});
+		if (elapsed >= pageBudgetMs) return withNotes(present(pid, window_id, scan, {}), ["The page was still loading when this was read. Read the window again before acting on the page."]);
+		last = signature;
+		progress?.("waiting for the page to load");
+		await sleep(wait, undefined, { signal });
+	}
 }
 
 export async function getWindowAX(pid: number, window_id: number, signal?: AbortSignal, query?: string, role?: SnapshotRole): Promise<CuaResult> {
@@ -671,13 +704,14 @@ async function launchWithAXInner(args: Record<string, unknown>, signal?: AbortSi
 		if (!selected) throw new Error("No window available yet. Use cua_list_windows before acting.");
 		window_id = selected.window_id;
 		progress?.("reading window");
-		const ax = await getWindowAX(pid, window_id, signal);
+		const hosts = pageHosts(args.urls);
+		const ax = hosts.length ? await readPage(pid, window_id, hosts, signal, progress) : await getWindowAX(pid, window_id, signal);
 		if (ax.isError) throw new Error(ax.content.find((part) => part.type === "text")?.text);
 		// Keep the snapshot identity and Space metadata of the read, not only the launch reply.
 		const { snapshot_id, ui_tree_revision, on_current_space, off_space_staleness } = ax.details;
-		const result = axResult(launch, String(ax.details.tree_markdown), {
+		const result = withNotes(axResult(launch, String(ax.details.tree_markdown), {
 			pid, window_id, windows, snapshot_id, ui_tree_revision, on_current_space, off_space_staleness, ax_role: "live",
-		});
+		}), Array.isArray(ax.details.notes) ? ax.details.notes as string[] : []);
 		const metadata = JSON.stringify({
 			name: launch.details.name, bundle_id: launch.details.bundle_id, title: selected.title,
 			windows: windows.map(({ window_id, title }) => ({ window_id, title })),
