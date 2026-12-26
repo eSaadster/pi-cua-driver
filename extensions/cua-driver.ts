@@ -754,11 +754,21 @@ const cuaRunScript = defineTool({
 	},
 });
 
-const SelectorParam = Type.Object({
+const SelectorFields = {
 	role: Type.String({ minLength: 1, maxLength: 40 }),
 	title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
 	label: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
 	identifier: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+};
+const SelectorParam = Type.Object({
+	...SelectorFields,
+	parent: Type.Optional(Type.Object({
+		...SelectorFields,
+		contains: Type.Object({
+			...SelectorFields,
+			value: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+		}, { additionalProperties: false }),
+	}, { additionalProperties: false, description: "In ordered goals, scope the target to a unique AX container with an exact identifying descendant" })),
 }, { additionalProperties: false });
 
 const cuaExecuteGoal = defineTool({

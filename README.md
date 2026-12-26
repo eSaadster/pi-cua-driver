@@ -151,7 +151,15 @@ Use `cua_execute_goal` when the next step depends on what the app shows. Approve
 
 Each approved action runs at most once. The loop stops at the step limit, on an undecided answer, or when no unique approved control is visible, and returns the current AX tree.
 
-Set `CUA_OPENCODE_API_KEY` or `OPENCODE_API_KEY`. The extension also reuses `SYSTEM_ONE_API_KEY` when `SYSTEM_ONE_BASE_URL` points at OpenCode Zen. Without a key, smart replay and goals fail before any action runs.
+With `ordered: true`, `parent.contains` can identify a control by another element in the same AX container. For example, this Finder action presses the disclosure triangle in the row that contains the `Projects` folder:
+
+```json
+{"action":"press","target":{"role":"AXDisclosureTriangle","parent":{"role":"AXRow","contains":{"role":"AXTextField","value":"Projects"}}}}
+```
+
+The container, identifying descendant, and target must each match once. The same selector works for `done.target`. Parent-relative goals use full AX snapshots and never call Zen.
+
+Set `CUA_OPENCODE_API_KEY` or `OPENCODE_API_KEY` for decisions that need Zen. The extension also reuses `SYSTEM_ONE_API_KEY` when `SYSTEM_ONE_BASE_URL` points at OpenCode Zen.
 
 ### What reaches OpenCode
 

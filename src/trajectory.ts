@@ -132,11 +132,17 @@ function actionMatches(goal: GoalObservation, name: string, args: Args): boolean
 async function fusedAction(goal: GoalObservation, token: string, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
 	const { pid, window_id, tool, value } = goal;
 	goal.dispatched = true;
-	const result = await callTool("run_steps", {
-		pid, window_id,
-		steps: [{ tool, args: { pid, window_id, element_token: token, post_action_wait: "none", ...(value !== undefined && { value }) } }],
-		observe: { include_screenshot: false, since: null },
-	}, options);
+	let result: CuaResult;
+	try {
+		result = await callTool("run_steps", {
+			pid, window_id,
+			steps: [{ tool, args: { pid, window_id, element_token: token, post_action_wait: "none", ...(value !== undefined && { value }) } }],
+			observe: { include_screenshot: false, since: null, ...(goal.requireComplete && { max_elements: wideElements }) },
+		}, options);
+	} catch (error) {
+		markUnverified(pid, tool, knownOffSpace(pid), { windowId: window_id, index: goal.element_index, reason: "lost" });
+		throw error;
+	}
 	if (result.isError) return result;
 	const { steps, observation } = result.details as {
 		steps?: { ok?: boolean; message?: string }[];
@@ -147,7 +153,12 @@ async function fusedAction(goal: GoalObservation, token: string, options: { sign
 	}
 	const state = observation?.state;
 	if (observation?.ok && state?.pid === pid && state.window_id === window_id) {
-		goal.nodes = recordRead(pid, window_id, { details: state, content: [] }, {}).nodes;
+		const read = recordRead(pid, window_id, { details: state, content: [] }, {});
+		if (!goal.requireComplete || (read.diff === undefined && state.truncated !== true &&
+			typeof state.tree_markdown === "string" && typeof state.snapshot_id === "string")) {
+			goal.nodes = read.nodes;
+			goal.snapshotId = typeof state.snapshot_id === "string" ? state.snapshot_id : undefined;
+		}
 	}
 	const details = { completed: 1 };
 	return { content: [{ type: "text", text: "Driver completed one action." }], details, structuredContent: details };

@@ -13,6 +13,7 @@ export interface AXNode extends Selector {
 	depth: number;
 	value?: string;
 	placeholder?: string;
+	pressable?: boolean;
 	state: string;
 }
 
@@ -71,6 +72,7 @@ export function parseAX(tree: string): AXNode[] {
 			role, index: index === undefined ? undefined : Number(index), depth: Math.floor(indent.length / 2),
 			title: title?.[1] || undefined, label: label || undefined,
 			identifier: identifier?.[1] ?? identifier?.[2], value: value?.[1], placeholder: placeholder || undefined,
+			...(role === "AXDisclosureTriangle" && { pressable: /(?:^|\s)actions=\[[^\]]*\b(?:press|AXPress)\b/.test(bare) }),
 			state: bare.match(/\b(?:disabled|enabled=false|selected|checked|focused|expanded|collapsed|readonly)\b(?:=(?:true|false))?/g)?.join(" ") ?? "",
 		});
 	}

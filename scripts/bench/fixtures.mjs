@@ -51,7 +51,9 @@ export async function createWarmChrome() {
   return holder;
 }
 
-export async function prepare(kind, manifest, pool) {
+const legacyControl = control;
+
+export async function prepare(kind, manifest, pool, control = legacyControl) {
   const started = performance.now();
   const dir = await mkdtemp('/tmp/pi-cua-bench-');
   const nonce = basename(dir);
@@ -80,7 +82,8 @@ export async function prepare(kind, manifest, pool) {
     done = {target:{role:'AXTextField'}, value:`Leaf-${nonce}`};
     initial = 'BranchOne';
   }
-  const state = () => control('get_window_state', {...target, session:gradeSession, include_screenshot:false});
+  const state = () => control('get_window_state', {...target, session:gradeSession, include_screenshot:false,
+    ...(kind==='finder'&&control!==legacyControl?{max_elements:2000}:{})});
   const rootOK = snap => snap.pid === target.pid && snap.window_id === target.window_id && snap.window_title === (kind==='finder'?nonce:tab);
   async function cleanup() {
     if (kind!=='finder') {

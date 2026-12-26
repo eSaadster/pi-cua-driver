@@ -91,13 +91,14 @@ export function instrument(socketPath) {
       const auth=trial.auth.find(x=>!x.used);
       const step=args.steps?.[0], action=step?.args, observe=args.observe;
       const keys=(object,expected)=>object&&Object.keys(object).every(k=>expected.includes(k));
-      if (!auth || !auth.snapshotId || auth.folder || trial.snapshotSocket!==this || trial.snapshot?.snapshot_id!==auth.snapshotId ||
+      if (!auth || !auth.snapshotId || trial.snapshotSocket!==this || trial.snapshot?.snapshot_id!==auth.snapshotId ||
+        (auth.folder && (!trial.relative || trial.snapshot?.window_title!==auth.windowTitle || finderDisclosure(trial.snapshot.tree_markdown,auth.folder)!==auth.index)) ||
         args.pid!==pid || args.window_id!==window_id || !keys(args,['pid','window_id','steps','observe']) ||
         !Array.isArray(args.steps) || args.steps.length!==1 || !keys(step,['tool','args']) || step.tool!==auth.name ||
         !keys(action,['pid','window_id','element_token','value','post_action_wait']) || action.pid!==pid || action.window_id!==window_id ||
         action.element_token!==`${auth.snapshotId}:${auth.index}` || action.value!==auth.value || action.post_action_wait!=='none' ||
-        !keys(observe,['pid','window_id','include_screenshot','since']) || (observe.pid??args.pid)!==pid || (observe.window_id??args.window_id)!==window_id ||
-        observe.include_screenshot!==false || observe.since!==null) {
+        !keys(observe,['pid','window_id','include_screenshot','since',...(trial.relative?['max_elements']:[])]) || (observe.pid??args.pid)!==pid || (observe.window_id??args.window_id)!==window_id ||
+        observe.include_screenshot!==false || observe.since!==null || (trial.relative && observe.max_elements!==2000)) {
         trial.wrong_target_actions++;
         return denyWire('Benchmark wire guard: fused step did not match a current, unused Pi authorization');
       }
@@ -155,7 +156,18 @@ export function instrument(socketPath) {
             ...(d.route ? {route:d.route} : {}), ...(d.delivery?.mode ? {delivery_mode:d.delivery.mode} : {}),
             ...(d.user_disturbance ? {user_disturbance:d.user_disturbance} : {}),
             ...(r.ok===false?{error:r.error}:{}), ...(r.result?.isError&&!d.refusal?{error:r.result.content?.filter(c=>c.type==='text').map(c=>c.text).join('\n')}: {})});
-          if (p.entry.name==='run_steps') p.entry.fused_outcome={ok:d.ok, failed_step:d.failed_step, step_ok:d.steps?.[0]?.ok, observation_ok:d.observation?.ok};
+          if (p.entry.name==='run_steps') {
+            const step=d.steps?.[0];
+            p.entry.fused_outcome={ok:d.ok, failed_step:d.failed_step, step_ok:step?.ok, observation_ok:d.observation?.ok};
+            if (p.trial.relative) {
+              const state=d.observation?.state;
+              p.entry.observed={snapshot:state?.snapshot_id, truncated:state?.truncated, reason:state?.truncation_reason,
+                count:state?.returned_element_count, full:typeof state?.tree_markdown==='string', diff:typeof state?.tree_diff==='string', exact:state?.pid===p.trial.fixture.target.pid&&state?.window_id===p.trial.fixture.target.window_id};
+              const index=Number(p.entry.args.steps[0].args.element_token.split(':')[1]);
+              p.entry.finder_ax_press=step?.ok===true&&new RegExp(`^(?:Sent, effect not verified: )?Performed AXPress on \\[${index}\\] AXDisclosureTriangle\\b`).test(step.message??'');
+              p.entry.fused_outcome.message=step?.message;
+            }
+          }
           const snapshot=p.entry.name==='get_window_state'?d:p.entry.name==='run_steps'&&d.observation?.ok?d.observation.state:undefined;
           if (snapshot?.snapshot_id && snapshot.pid===p.trial.fixture.target.pid && snapshot.window_id===p.trial.fixture.target.window_id) {
             p.trial.snapshot=snapshot;

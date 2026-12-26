@@ -1,4 +1,4 @@
-import { compactAX, type AXNode, type Selector } from "./ax.js";
+import { compactAX, isDisabled, type AXNode, type Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import type { CuaResult } from "./client.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, supportedFor } from "./decision-targets.js";
@@ -7,15 +7,17 @@ import { goalObservation, settleGoalObservation, structuralSignature, type GoalO
 import { attachTimings, timed, timedSync, withTimings } from "./metrics.js";
 import { pickLocal } from "./prefilter.js";
 import { controlLabel, type Progress } from "./progress.js";
-import { scanWindow, snapshotToken } from "./windows.js";
+import { scanWindow, snapshotToken, wideElements } from "./windows.js";
 
-type Action = { target: Selector } & ({ action: "press" } | { action: "set_value"; value: string });
+type Anchor = Selector & { value?: string };
+type GoalSelector = Selector & { parent?: Selector & { contains: Anchor } };
+type Action = { target: GoalSelector } & ({ action: "press" } | { action: "set_value"; value: string });
 interface Goal {
 	pid: number;
 	window_id: number;
 	goal: string;
 	allow: Action[];
-	done: { target: Selector; value?: string };
+	done: { target: GoalSelector; value?: string };
 	max_steps?: number;
 	ordered?: boolean;
 }
@@ -28,9 +30,50 @@ function named(selector: Selector): boolean {
 	return !!(selector.title?.trim() || selector.label?.trim() || selector.identifier?.trim());
 }
 
-function visible(nodes: AXNode[], selector: Selector): AXNode | undefined {
-	const matches = nodes.filter((node) => matchesSelector(node, selector));
-	return matches.length === 1 ? matches[0] : undefined;
+function visible(nodes: AXNode[], selector: GoalSelector): AXNode | undefined {
+	const { parent } = selector;
+	if (!parent) {
+		const matches = nodes.filter((node) => matchesSelector(node, selector));
+		return matches.length === 1 ? matches[0] : undefined;
+	}
+	const { contains } = parent;
+	let matchedParent = false;
+	let target: AXNode | undefined;
+	for (let i = 0; i < nodes.length; i++) {
+		const node = nodes[i];
+		if (!matchesSelector(node, parent)) continue;
+		let anchors = 0;
+		let safeAnchor = false;
+		let count = 0;
+		let found: AXNode | undefined;
+		for (let j = i + 1; j < nodes.length && nodes[j].depth > node.depth; j++) {
+			const child = nodes[j];
+			if (child.role === parent.role) {
+				while (j + 1 < nodes.length && nodes[j + 1].depth > child.depth) j++;
+				continue;
+			}
+			if (matchesSelector(child, contains) && (contains.value === undefined || child.value === contains.value)) {
+				anchors++;
+				safeAnchor = !blockedTarget(child);
+			}
+			if (matchesSelector(child, selector)) {
+				count++;
+				found = child;
+			}
+		}
+		if (!anchors) continue;
+		if (matchedParent || anchors !== 1 || !safeAnchor || blockedTarget(node)) return;
+		matchedParent = true;
+		if (count === 1) target = found;
+	}
+	return target;
+}
+
+function canAct(node: AXNode, target: GoalSelector): boolean {
+	if (target.parent && node.role === "AXDisclosureTriangle") {
+		return node.index !== undefined && node.pressable === true && !isDisabled(node) && !blockedTarget(node);
+	}
+	return actionable(node) && !blockedTarget(node);
 }
 
 export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
@@ -39,9 +82,14 @@ export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSign
 }
 
 async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
-	// A role-only completion selector is valid when that role is unique in the window.
-	if (!goal.done.target.role || goal.allow.some(({ target }) => !named(target))) {
-		throw new Error("Each goal selector needs a role and a title, label or identifier.");
+	const relative = [...goal.allow.map(({ target }) => target.parent), goal.done.target.parent].filter((parent) => parent !== undefined);
+	if (relative.length && !goal.ordered) throw new Error("Parent-relative goal selectors require ordered:true.");
+	if (relative.some((parent) => blockedTarget(parent) || blockedTarget(parent.contains) ||
+		!named(parent.contains) && !parent.contains.value?.trim())) {
+		throw new Error("Each parent needs a non-sensitive descendant selector with an exact name, identifier or value.");
+	}
+	if (!goal.done.target.role || goal.allow.some(({ target }) => !named(target) && !(target.parent && target.role === "AXDisclosureTriangle"))) {
+		throw new Error("Each action needs a named target or a parent-relative disclosure triangle.");
 	}
 	if (goal.allow.some(({ target, action }) => blockedTarget(target) ||
 		!supportedFor(action === "press" ? "cua_click" : "cua_set_value", target.role))) {
@@ -52,12 +100,19 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 	const { pid, window_id, max_steps = 5 } = goal;
 	const used = new Set<number>();
 	let nodes: AXNode[] = [];
+	let observedSnapshot: string | undefined;
 	let attempted = false;
 	const decisions: Array<{ step: number; source: DecisionSource; action?: number }> = [];
 
 	async function read(since?: boolean) {
-		const snap = await scanWindow(pid, window_id, runSignal, since ? { since: "latest" } : {});
+		const snap = await scanWindow(pid, window_id, runSignal, relative.length ? { max_elements: wideElements } : since ? { since: "latest" } : {});
 		checkResult(snap.result);
+		const details = snap.result.details;
+		if (relative.length && (snap.diff !== undefined || details.truncated === true || typeof details.tree_markdown !== "string" ||
+			details.pid !== pid || details.window_id !== window_id || typeof details.snapshot_id !== "string")) {
+			throw new Error("Parent-relative goals require a complete AX snapshot of the goal window.");
+		}
+		observedSnapshot = typeof details.snapshot_id === "string" ? details.snapshot_id : undefined;
 		nodes = snap.nodes;
 	}
 
@@ -70,7 +125,7 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 		return goal.allow.flatMap((action, i) => {
 			if (used.has(i)) return [];
 			const node = visible(nodes, action.target);
-			return node && actionable(node) && !blockedTarget(node) ? [{ id: `a${i}`, label: `${action.action} ${labelOf(action.target)}` }] : [];
+			return node && canAct(node, action.target) ? [{ id: `a${i}`, label: `${action.action} ${labelOf(action.target)}` }] : [];
 		});
 	}
 
@@ -137,13 +192,17 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 				if (finished()) break;
 			}
 			const node = visible(nodes, action.target);
-			if (!node || !actionable(node) || blockedTarget(node)) return result("stopped", "chosen control changed before dispatch");
+			if (!node || !canAct(node, action.target)) return result("stopped", "chosen control changed before dispatch");
 			const tool = action.action === "press" ? "click" : "set_value";
 			const element_index = node.index!;
 			const value = action.action === "set_value" ? action.value : undefined;
 			const args = { pid, window_id, element_index, ...(value !== undefined && { value }) };
-			const observation: GoalObservation = { tool, pid, window_id, element_index, value, token: snapshotToken(pid, window_id, element_index) };
-			const before = observation.token ? structuralSignature(nodes) : undefined;
+			const token = snapshotToken(pid, window_id, element_index);
+			if (relative.length && (!token || token !== `${observedSnapshot}:${element_index}`)) {
+				return result("stopped", "AX snapshot changed before the parent-relative action");
+			}
+			const observation: GoalObservation = { tool, pid, window_id, element_index, value, token, requireComplete: relative.length > 0 };
+			const before = token ? structuralSignature(nodes) : undefined;
 			progress?.(`step ${step}: ${action.action === "press" ? "press" : "set"} ${controlLabel(action.target) ?? action.target.role}`);
 			attempted = true;
 			// invoke still runs Pi's nested policy. Only the actual child handler
@@ -151,8 +210,10 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 			checkResult(await goalObservation.run(observation, () => invoke(`cua_${tool}`, args, runSignal)));
 			attempted = false;
 			used.add(i);
-			if (observation.nodes) nodes = observation.nodes;
-			else {
+			if (observation.nodes) {
+				nodes = observation.nodes;
+				observedSnapshot = observation.snapshotId;
+			} else {
 				progress?.(`step ${step}: reading window`);
 				await read();
 			}

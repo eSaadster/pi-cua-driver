@@ -10,7 +10,9 @@ export interface GoalObservation {
 	element_index: number;
 	value?: string;
 	token?: string;
+	requireComplete?: boolean;
 	dispatched?: boolean;
+	snapshotId?: string;
 	nodes?: AXNode[];
 }
 
