@@ -375,6 +375,8 @@ export async function setRecording(enabled: boolean, outputDir?: string, signal?
 			dir = directory(outputDir);
 			await mkdir(dir, { recursive: true, mode: 0o700 });
 			if ((await readdir(dir)).length) throw new Error("Use a new or empty trajectory directory.");
+			// The driver reports canonical paths (on macOS /tmp is /private/tmp).
+			dir = await realpath(dir);
 		} else {
 			await mkdir(root(), { recursive: true, mode: 0o700 });
 			dir = await mkdtemp(join(root(), "workflow-"));
@@ -388,7 +390,10 @@ export async function setRecording(enabled: boolean, outputDir?: string, signal?
 	if (!active) throw new Error("This session did not start a recording.");
 	const state = await callTool("get_recording_state", {}, { signal });
 	checkResult(state);
-	if (state.details.output_dir !== active.dir || !(state.details.enabled || state.details.recording)) {
+	const reported = typeof state.details.output_dir === "string"
+		? await realpath(state.details.output_dir).catch(() => state.details.output_dir)
+		: undefined;
+	if (reported !== active.dir || !(state.details.enabled || state.details.recording)) {
 		recording = undefined;
 		throw new Error("The active recording changed. No recording was stopped.");
 	}

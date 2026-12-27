@@ -18,13 +18,24 @@ Run `/cua-run search {"city":"London"}` to replay a saved workflow in TypeScript
 
 AX-only reads skip screenshot capture on supported drivers, over the socket and through the CLI fallback. AX reads and `cua_run_steps` observations never pass an image to the model; only `cua_screenshot` and explicit `som`/`vision` modes do.
 
-On driver 0.81.1, Pi uses the existing local socket for AX tools and explicit screenshots. In local tests, `get_config` was faster over this socket than over a v1 `session_begin` control stream. Pi doesn’t subscribe to live frames or use the shared-memory video ring.
+On cua-driver 0.86.0, Pi uses the existing local socket for AX tools and explicit screenshots. In local tests, `get_config` was faster over this socket than over a v1 `session_begin` control stream. Pi doesn’t subscribe to live frames or use the shared-memory video ring.
 
-Pi keeps up to four idle connections. Each call has its own connection until the reply arrives, so concurrent reads can finish in any order. Pi disables the default agent cursor and clears reported action delays when it opens a connection. It never retries a dispatched action after a lost reply.
+Starting with 0.86, element tokens belong to the connection’s session and another read replaces the previous snapshot. Pi therefore opens one warm connection with one public `pi-cua-…` session and serializes its requests on 0.86. That keeps every token from a read valid for the action that follows it. On older drivers Pi keeps up to four idle connections, so concurrent reads can finish in any order. Pi disables the agent cursor for its session and clears reported legacy action delays. It never retries a dispatched action after a lost reply.
 
-To time the local driver without GUI input, run `npm run build` and `node scripts/verify/socket-perf.mjs`. It reports median and p95 times for 100 warm `get_config` calls and 100 bursts of four parallel calls.
+To time the local driver without GUI input, run `npm run build` and `node scripts/verify/socket-perf.mjs`. It reports median and p95 times for 100 warm `get_config` calls and bursts at widths 1 and 4. On 0.86 those bursts queue on the one session; older drivers send them on parallel sockets.
 
 The [live benchmark](scripts/bench/README.md) reports end-to-end time for Chrome goals and breaks out model time.
+
+### cua-driver 0.86 compatibility
+
+Upstream 0.86 consolidated desktop tools and retired some older ones. The `cua_*` tool names and arguments in Pi stay the same; the extension translates them on the wire:
+
+- `cua_right_click` and `cua_double_click` become `click` with `button:"right"` or `count:2`. `cua_hotkey` becomes `press_key` with its last key and the preceding modifiers. The same mapping applies inside `cua_run_steps`, where upstream only accepts `click`, `set_value`, `type_text`, `press_key`, `scroll` and `drag`.
+- AX and screenshot reads use `include_accessibility_tree` and `include_screenshot`; `capture_mode` was removed upstream. AX-only reads still leave the screenshot out.
+- A `cua_run_steps` observation asks for a full snapshot. Upstream refreshes its own snapshot between steps, so a default `since:"latest"` diff would be against an internal baseline the extension never showed the model and its indices would be unusable.
+- The session cursor controls map to the consolidated `set_agent_cursor` and `get_agent_cursor_state`. `cua_get_cursor_position`, `cua_move_cursor`, `cua_get_screen_size` and `cua_zoom` have no 0.86 equivalent and return the driver’s unknown-tool refusal; they remain available through `PI_CUA_ALL_TOOLS=1` for older drivers.
+- Recording compares canonical output paths, because 0.86 reports `/private/tmp/...` for a `/tmp/...` directory. Recorded skills still store selectors and replay through the same fresh-snapshot tokens.
+- A modern CLI refusal exits non-zero and prints structured JSON on stdout. The fallback parses that as a tool error instead of losing the reason; inline CLI screenshots become image blocks.
 
 ### Loop overhead changes
 
@@ -183,7 +194,7 @@ These rules come from a failed Slack DM run on cua-driver 0.76.7. That run made 
 
 ## Menus, scripts, on-screen text and the agent screen
 
-These tools need a driver that offers the matching native tool (tested against the tool contracts of cua-driver 0.81.1). On an older driver they say so and nothing runs.
+These tools need a driver that offers the matching native tool (tested against cua-driver 0.86.0; the 0.76–0.85 contracts remain supported). On an older driver they say so and nothing runs.
 
 - `cua_invoke_menu` runs one menu command by path and returns the window's tree. The app can come forward for a moment, so the call waits until the user has been idle for 3 s and is refused if they are busy. With `PI_CUA_FOREGROUND=ask` or `never` it needs `delivery_mode:"foreground"`. Commands named Send, Post, Publish or Submit are refused.
 - `cua_run_script` runs JavaScript in the driver's sandbox against one window. The extension replaces the driver's API with a smaller one: controls are addressed by role and name, each match is checked before input, and sends, Return, line breaks and sensitive controls are refused. The model check covers these rules.
@@ -194,7 +205,7 @@ These tools need a driver that offers the matching native tool (tested against t
 
 ## Connection failures
 
-The extension finds the Unix socket through `cua-driver status` and connects to `cua-driver serve`. If it cannot connect, it uses `cua-driver call`, passing only the flags that this CLI lists in `cua-driver call --help` (0.76 rejects `--raw` and `--compact`).
+The extension finds the Unix socket through `cua-driver status` and connects to `cua-driver serve`. If it cannot connect, it uses the CLI, passing only flags listed in `cua-driver call --help` (older releases reject `--raw` and `--compact`; 0.86 uses structured output). A modern CLI refusal is parsed from stdout as a tool error. For tests, `CUADRIVER_SOCKET` overrides the socket passed to the CLI.
 
 If the connection drops after dispatch, the app may already have received the action. The extension reports the error without repeating the action through the CLI. Check the window before retrying a submission.
 
@@ -218,15 +229,15 @@ Every declared tool costs input tokens on every model request. These utility too
 
 | Task | Tools |
 | --- | --- |
-| Control the cursor overlay | `cua_set_agent_cursor_enabled`, `cua_set_agent_cursor_motion`, `cua_get_agent_cursor_state`, `cua_move_cursor` |
-| Check the display | `cua_get_screen_size`, `cua_get_cursor_position`, `cua_zoom` |
+| Control the cursor overlay | `cua_set_agent_cursor_enabled`, `cua_set_agent_cursor_motion`, `cua_get_agent_cursor_state`, `cua_move_cursor` (last one retired in 0.86) |
+| Check the display | `cua_get_screen_size`, `cua_get_cursor_position`, `cua_zoom` (retired in 0.86; kept for older drivers) |
 | Configure the driver | `cua_get_config`, `cua_set_config`, `cua_get_recording_state` |
 
 `node scripts/verify/prompt-tokens.mjs [--session <pi session .jsonl>]` counts the tokens the extension adds to each request (tool declarations, prompt snippets, guidelines and the skill) and, for a session log, splits its first request by source.
 
 ## Development
 
-Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against a mock daemon and CLI. The tests do not control real apps. Regression fixtures with cua-driver 0.76.7 reply shapes are in `tests/fixtures/`. `npm run verify` runs the bounded model check of the input rules (`scripts/verify/model-check.mjs`) and loads the extension through Pi's own loader. It also runs `scripts/verify/driver-tools.mjs`, which replays the failures these tools fix against a scripted driver; pass it another build's `dist` to compare.
+Use Node.js 20.6 or later. Run `npm install` to install dependencies. Run `npm run build` to compile TypeScript. `npm test` builds the project and runs the tests against mock daemons and CLIs for both the 0.86 contract and older reply shapes. The tests do not control real apps. Regression fixtures with cua-driver 0.76.7 reply shapes are in `tests/fixtures/`. `npm run verify` runs the bounded model check of the input rules (`scripts/verify/model-check.mjs`) and loads the extension through Pi's own loader. It also runs `scripts/verify/driver-tools.mjs`, which replays the failures these tools fix against a scripted driver; pass it another build's `dist` to compare.
 
 ## License
 

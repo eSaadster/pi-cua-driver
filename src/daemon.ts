@@ -1,21 +1,38 @@
 import { Socket } from "node:net";
+import { DEFAULT_SESSION, isModernVersion, modernizeCall } from "./protocol.js";
 
 // The compatibility stream has no request IDs. Lease each socket exclusively
 // through its reply; retain a small warm set for parallel reads and captures.
+// Starting with 0.86, window tokens belong to the connection's session and
+// another read of the window replaces them. Modern drivers therefore keep one
+// connection and serialize requests; older drivers keep the parallel pool.
 const idle: Socket[] = [];
 const maxIdle = 4;
 let idlePath: string | undefined;
 let generation = 0;
 const supportsIncludeScreenshot = new WeakSet<Socket>();
+let modeKind: "modern" | "legacy" | undefined;
+let modePath: string | undefined;
+let detecting: Promise<void> | undefined;
+let detectRelease: (() => void) | undefined;
+let modernTail: Promise<void> = Promise.resolve();
 
 export function closeDaemonConnection(): void {
 	generation++;
 	for (const socket of idle.splice(0)) socket.destroy();
+	modeKind = undefined;
+	modePath = undefined;
+}
+
+function resetForPath(path: string): void {
+	if (idlePath === undefined || idlePath === path) return;
+	closeDaemonConnection();
+	idlePath = undefined;
 }
 
 function acquire(path: string): Socket | undefined {
 	if (idlePath !== path) {
-		closeDaemonConnection();
+		for (const socket of idle.splice(0)) socket.destroy();
 		idlePath = path;
 	}
 	while (idle.length) {
@@ -32,19 +49,67 @@ export async function callDaemon(
 	{ signal, timeout = 30_000 }: { signal?: AbortSignal; timeout?: number } = {},
 ): Promise<unknown> {
 	signal?.throwIfAborted();
-	const axOnly = name === "get_window_state" && args.capture_mode === "ax" &&
-		!args.screenshot_out_file && args.include_screenshot === undefined;
-	// Capture inputs before asynchronous setup. Only AX reads depend on the
-	// capability advertised by this socket's get_config reply.
-	const request = axOnly ? undefined : JSON.stringify({ method: "call", name, args }) + "\n";
-	if (axOnly) args = { ...args };
+	resetForPath(path);
+	if (modeKind === "modern" && modePath === path) {
+		const run = modernTail.then(() => {
+			signal?.throwIfAborted();
+			return request(path, name, args, { signal, timeout });
+		});
+		modernTail = run.then(() => undefined, () => undefined);
+		return run;
+	}
+	if (modeKind === "legacy" && modePath === path) return request(path, name, args, { signal, timeout });
+	// The first request decides which contract this daemon speaks. Hold the
+	// other callers until that one connection has negotiated the mode.
+	if (detecting) {
+		await detecting;
+		signal?.throwIfAborted();
+		return callDaemon(path, name, args, { signal, timeout });
+	}
+	let release!: () => void;
+	detecting = new Promise<void>((resolve) => { release = resolve; });
+	const gate = release;
+	detectRelease = gate;
+	try {
+		return await request(path, name, args, { signal, timeout });
+	} finally {
+		if (detectRelease === gate) {
+			detectRelease = undefined;
+			detecting = undefined;
+			gate();
+		}
+	}
+}
+
+function releaseLegacyGate(): void {
+	if (!detectRelease) return;
+	const release = detectRelease;
+	detectRelease = undefined;
+	detecting = undefined;
+	release();
+}
+
+function request(
+	path: string,
+	name: string,
+	input: Record<string, unknown>,
+	{ signal, timeout = 30_000 }: { signal?: AbortSignal; timeout?: number },
+): Promise<unknown> {
+	signal?.throwIfAborted();
+	const modern = () => modeKind === "modern" && modePath === path;
+	const axOnly = name === "get_window_state" && input.capture_mode === "ax" &&
+		!input.screenshot_out_file && input.include_screenshot === undefined;
+	// Capture inputs before asynchronous setup. A modern call is translated only
+	// after get_config says which contract the daemon implements.
+	const args = axOnly ? { ...input } : input;
 	const cached = acquire(path);
 	const lease = generation;
 	const socket = cached ?? new Socket();
+	const modernConnection = modern();
 
 	return new Promise((resolve, reject) => {
 		let sent = false;
-		let setup: "cursor" | "cursor_fallback" | "config" | "delays" | undefined;
+		let setup: "cursor" | "cursor_fallback" | "cursor_new" | "config" | "delays" | undefined;
 		let size = 0;
 		const chunks: Buffer[] = [];
 		const timer = setTimeout(() => fail(new Error(`cua-driver ${name} timed out`)), timeout);
@@ -66,28 +131,68 @@ export async function callDaemon(
 			else reject(error);
 		}
 
+		function write(method: string, tool: string, toolArgs: Record<string, unknown>) {
+			socket.write(JSON.stringify({ method, name: tool, args: toolArgs }) + "\n");
+		}
+
 		// Setup runs on this connection, before the caller's request. An older
 		// daemon can reject an optional setting without blocking the actual tool.
 		function configure() {
 			setup = "cursor";
-			socket.write('{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":false,"cursor_id":"default"}}\n');
+			write("call", "set_agent_cursor_enabled", { enabled: false, cursor_id: "default" });
 		}
 
-		function advanceSetup(reply: { ok: boolean; result?: { isError?: boolean; structuredContent?: Record<string, unknown> } }) {
-			if (setup === "cursor" && (reply.ok !== true || reply.result?.isError === true)) {
-				// New drivers scope the default cursor to the socket session and
-				// reject the legacy cursor_id. Retry this optional toggle only once.
+		const failureText = (reply: { error?: unknown; result?: { content?: Array<{ text?: unknown }> } }) =>
+			`${typeof reply.error === "string" ? reply.error : ""} ${(reply.result?.content ?? []).map((part) => typeof part.text === "string" ? part.text : "").join(" ")}`;
+
+		function advanceSetup(reply: { ok: boolean; error?: unknown; result?: { isError?: boolean; content?: Array<{ text?: unknown }>; structuredContent?: Record<string, unknown> } }) {
+			const failed = reply.ok !== true || reply.result?.isError === true;
+			const why = failureText(reply);
+			if (setup === "cursor") {
+				if (!failed) {
+					setup = "config";
+					write("call", "get_config", {});
+					return;
+				}
+				if (/unknown tool:?\s*set_agent_cursor_enabled/i.test(why)) {
+					setup = "cursor_new";
+					write("call", "set_agent_cursor", { enabled: false, session: DEFAULT_SESSION });
+					return;
+				}
+				// Drivers that scope the default cursor to the socket session reject
+				// the legacy cursor_id. Retry that optional toggle only once.
 				setup = "cursor_fallback";
-				socket.write('{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":false}}\n');
+				write("call", "set_agent_cursor_enabled", { enabled: false });
 				return;
 			}
-			if (setup === "cursor" || setup === "cursor_fallback") {
+			if (setup === "cursor_fallback") {
+				if (failed && /unknown tool:?\s*set_agent_cursor_enabled/i.test(why)) {
+					setup = "cursor_new";
+					write("call", "set_agent_cursor", { enabled: false, session: DEFAULT_SESSION });
+					return;
+				}
 				setup = "config";
-				socket.write('{"method":"call","name":"get_config","args":{}}\n');
+				write("call", "get_config", {});
 				return;
 			}
-			if (setup === "config" && reply.ok) {
+			if (setup === "cursor_new") {
+				setup = "config";
+				write("call", "get_config", {});
+				return;
+			}
+			if (setup === "config" && reply.ok && reply.result?.isError !== true) {
 				const config = reply.result?.structuredContent ?? {};
+				const isModern = isModernVersion(config.version);
+				if (isModern) {
+					modeKind = "modern";
+					modePath = path;
+				} else if (!modernConnection) {
+					modeKind = "legacy";
+					modePath = path;
+					// Legacy drivers keep the parallel pool: other callers may open
+					// their own connections as soon as the contract is known.
+					releaseLegacyGate();
+				}
 				if (typeof config.get_window_state === "object" && config.get_window_state !== null) {
 					supportsIncludeScreenshot.add(socket);
 				}
@@ -97,7 +202,7 @@ export async function callDaemon(
 				}
 				if (Object.keys(overrides).length) {
 					setup = "delays";
-					socket.write(JSON.stringify({ method: "call", name: "set_config", args: overrides }) + "\n");
+					write("call", "set_config", overrides);
 					return;
 				}
 			}
@@ -106,15 +211,34 @@ export async function callDaemon(
 
 		function send() {
 			setup = undefined;
-			// Modern drivers ignore capture_mode for screenshot capture. Learn the
-			// explicit flag from the existing setup reply, even on the first call.
-			if (axOnly && supportsIncludeScreenshot.has(socket)) args.include_screenshot = false;
+			let request: string;
+			if (modern()) {
+				const mapped = modernizeCall(name, args);
+				const wire: Record<string, unknown> = { ...mapped.args };
+				if (wire.session === undefined) wire.session = DEFAULT_SESSION;
+				request = JSON.stringify({ method: "call", name: mapped.name, args: wire }) + "\n";
+			} else {
+				// Older drivers ignore capture_mode for screenshot capture. Learn the
+				// explicit flag from the setup reply, even on the first call.
+				if (axOnly && supportsIncludeScreenshot.has(socket)) args.include_screenshot = false;
+				request = JSON.stringify({ method: "call", name, args }) + "\n";
+			}
 			sent = true;
 			try {
-				socket.write(request ?? JSON.stringify({ method: "call", name, args }) + "\n");
+				socket.write(request);
 			} catch (error) {
 				fail(error);
 			}
+		}
+
+		function keep(socket: Socket, isModern: boolean): void {
+			if (lease !== generation) {
+				socket.destroy();
+				return;
+			}
+			if (isModern) idle.splice(0).forEach((other) => other !== socket && other.destroy());
+			if (idle.length < maxIdle) idle.push(socket.unref());
+			else socket.destroy();
 		}
 
 		function receive(chunk: Buffer) {
@@ -130,10 +254,20 @@ export async function callDaemon(
 					size = 0;
 					return advanceSetup(reply);
 				}
-				if (reply.ok !== true || !reply.result) throw new Error(reply.error ?? "Invalid cua-driver reply");
+				if (reply.ok !== true || !reply.result) {
+					if (modern()) {
+						// A daemon-level refusal (an unknown tool, for example) is a tool
+						// result the model can read, not a lost connection.
+						cleanup();
+						keep(socket, true);
+						const error = String(reply.error ?? "Invalid cua-driver reply");
+						resolve({ content: [{ type: "text", text: error }], structuredContent: { error, status: "refused" }, isError: true });
+						return;
+					}
+					throw new Error(reply.error ?? "Invalid cua-driver reply");
+				}
 				cleanup();
-				if (lease === generation && idle.length < maxIdle) idle.push(socket.unref());
-				else socket.destroy();
+				keep(socket, modern());
 				resolve(reply.result);
 			} catch (error) {
 				fail(error);

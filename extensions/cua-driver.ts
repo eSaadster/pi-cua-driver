@@ -321,6 +321,7 @@ const cuaHotkey = defineTool({
 	parameters: Type.Object({
 		pid: PidParam,
 		keys: Type.Array(Type.String()),
+		window_id: OptionalWindowId,
 		delivery_mode: OptionalDelivery,
 		session: OptionalSession,
 	}),

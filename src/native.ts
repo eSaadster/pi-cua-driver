@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { callTool, type CuaResult } from "./client.js";
+import { DEFAULT_SESSION as session } from "./protocol.js";
 import { foregroundPolicy, userIdle } from "./escalate.js";
 import type { Progress } from "./progress.js";
 import { unsupported } from "./steps.js";
@@ -8,8 +9,6 @@ import { knownOffSpace, markUnverified, onClear, reconcileBlock, settleReads, wi
 
 type Args = Record<string, unknown>;
 interface Rect { x: number; y: number; width: number; height: number }
-
-const session = `pi-cua-${process.pid}`;
 
 export function refuse(text: string): CuaResult {
 	return { content: [{ type: "text", text }], details: { error: text, dispatched: false }, isError: true };

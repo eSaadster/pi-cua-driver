@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { callDaemon, closeDaemonConnection } from "./daemon.js";
 import { timed } from "./metrics.js";
+import { isModernVersion, modernizeCall } from "./protocol.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -100,61 +101,105 @@ async function callToolInner(
 	if (Date.now() >= retryDiscoveryAt) daemonStatus = undefined;
 
 	const cli = await resolveCliPath();
-	const flags = await cliFlags(cli);
-	if (toolName === "get_window_state" && args?.capture_mode === "ax" && !args.screenshot_out_file &&
-		args.include_screenshot === undefined && await cliSupportsIncludeScreenshot(cli)) {
-		args = { ...args, include_screenshot: false };
+	const flags = await cliInfo(cli);
+	const effective = flags.modern ? modernizeCall(toolName, args ?? {}) : { name: toolName, args: args ?? {} };
+	if (!flags.modern && toolName === "get_window_state" && effective.args.capture_mode === "ax" && !effective.args.screenshot_out_file &&
+		effective.args.include_screenshot === undefined && flags.screenshotConfig) {
+		effective.args = { ...effective.args, include_screenshot: false };
 	}
 	// Without an explicit object, some CLI versions wait for JSON on stdin.
-	const cliArgs = ["call", toolName, JSON.stringify(args ?? {})];
+	const cliArgs = ["call", effective.name, JSON.stringify(effective.args)];
 	if (options?.raw && flags.raw) cliArgs.push("--raw");
 	if (flags.compact) cliArgs.push("--compact");
+	if (process.env.CUADRIVER_SOCKET) cliArgs.push("--socket", process.env.CUADRIVER_SOCKET);
 
-	const { stdout, stderr } = await execFileAsync(cli, cliArgs, {
-		signal: options?.signal,
-		timeout: options?.timeout ?? 30_000,
-		maxBuffer: 50 * 1024 * 1024, // 50 MB — large screenshots
-		env: { ...process.env },
-	});
+	let stdout: string;
+	let stderr: string;
+	try {
+		({ stdout, stderr } = await execFileAsync(cli, cliArgs, {
+			signal: options?.signal,
+			timeout: options?.timeout ?? 30_000,
+			maxBuffer: 50 * 1024 * 1024, // 50 MB — large screenshots
+			env: { ...process.env },
+		}));
+	} catch (error: unknown) {
+		options?.signal?.throwIfAborted();
+		// Modern CLIs exit 1 on a tool refusal and print the structured result
+		// on stdout. That is an answer from the driver, not a lost command.
+		const text = (error as { stdout?: unknown })?.stdout;
+		if (typeof text === "string" && text.trim()) {
+			try {
+				const result = normalizeResult(JSON.parse(text.trim()), options?.raw, flags.modern);
+				return { ...result, isError: true };
+			} catch {
+				// Not JSON: a launch, timeout or interrupted process error.
+			}
+		}
+		throw error;
+	}
 
 	if (stderr && stderr.includes("error")) {
 		// cua-driver exits non-zero on tool errors, but log stderr just in case
 		console.error(`cua-driver ${toolName} stderr: ${stderr}`);
 	}
 
-	return normalizeResult(JSON.parse(stdout.trim()), options?.raw);
+	return normalizeResult(JSON.parse(stdout.trim()), options?.raw, flags.modern);
 }
 
-let flagProbe: Promise<{ raw: boolean; compact: boolean }> | undefined;
-let screenshotProbe: Promise<boolean> | undefined;
-
-function cliFlags(cli: string) {
-	flagProbe ??= execFileAsync(cli, ["call", "--help"], { timeout: 5_000 })
-		.then(({ stdout, stderr }) => ({ raw: /--raw\b/.test(stdout + stderr), compact: /--compact\b/.test(stdout + stderr) }))
-		.catch(() => ({ raw: false, compact: false }));
-	return flagProbe;
+interface CliInfo {
+	raw: boolean;
+	compact: boolean;
+	modern: boolean;
+	screenshotConfig: boolean;
 }
 
-function cliSupportsIncludeScreenshot(cli: string): Promise<boolean> {
-	screenshotProbe ??= cliFlags(cli).then(({ compact }) => execFileAsync(cli, ["call", "get_config", "{}", ...(compact ? ["--compact"] : [])], { timeout: 10_000 }))
-		.then(({ stdout }) => {
-			const parsed = JSON.parse(stdout.trim());
-			const config = parsed?.structuredContent ?? parsed;
-			return typeof config?.get_window_state === "object" && config.get_window_state !== null;
+let probe: Promise<CliInfo> | undefined;
+
+function cliInfo(cli: string): Promise<CliInfo> {
+	probe ??= execFileAsync(cli, ["call", "--help"], { timeout: 5_000 })
+		.then(async ({ stdout, stderr }) => {
+			const raw = /--raw\b/.test(stdout + stderr);
+			const compact = /--compact\b/.test(stdout + stderr);
+			let config: Record<string, unknown> | undefined;
+			try {
+				const args = ["call", "get_config", "{}"];
+				if (compact) args.push("--compact");
+				if (process.env.CUADRIVER_SOCKET) args.push("--socket", process.env.CUADRIVER_SOCKET);
+				const got = await execFileAsync(cli, args, { timeout: 10_000 });
+				const parsed = JSON.parse(got.stdout.trim());
+				config = parsed?.structuredContent ?? parsed;
+			} catch {
+				// Older fixtures and CLIs without a live daemon keep the legacy path.
+			}
+			return {
+				raw, compact, modern: isModernVersion(config?.version),
+				screenshotConfig: typeof config?.get_window_state === "object" && config?.get_window_state !== null,
+			};
 		})
-		.catch(() => false);
-	return screenshotProbe;
+		.catch(() => ({ raw: false, compact: false, modern: false, screenshotConfig: false }));
+	return probe;
 }
 
 export function resetCliProbes(): void {
-	flagProbe = undefined;
-	screenshotProbe = undefined;
+	probe = undefined;
 }
 
 // The socket returns MCP CallTool.Result. The CLI usually unwraps structuredContent.
-function normalizeResult(parsed: unknown, raw = false): CuaResult {
+function normalizeResult(parsed: unknown, raw = false, modernCli = false): CuaResult {
 	if (typeof parsed !== "object" || parsed === null) {
 		return { content: [{ type: "text", text: String(parsed) }], details: {}, isError: false };
+	}
+	// A modern CLI fallback returns structured JSON with an inline base64 PNG
+	// instead of MCP content blocks. Surface it as the image block Pi expects.
+	if (modernCli && raw && typeof (parsed as Record<string, unknown>).screenshot_png_b64 === "string") {
+		const { screenshot_png_b64: data, ...rest } = parsed as Record<string, unknown> & { screenshot_png_b64: string };
+		return {
+			content: [
+				{ type: "image", data, mimeType: typeof rest.screenshot_mime_type === "string" ? rest.screenshot_mime_type : "image/png" },
+				{ type: "text", text: JSON.stringify(rest) },
+			],
+			structuredContent: rest, details: rest, isError: false,
+		};
 	}
 	const result = parsed as Partial<CuaResult>;
 	if (Array.isArray(result.content) && (raw || result.isError || !result.structuredContent)) {
@@ -185,7 +230,9 @@ export async function runCommand(
 	const cli = await resolveCliPath();
 
 	try {
-		const result = await execFileAsync(cli, [subcommand, ...args], {
+		const fullArgs = [subcommand, ...args];
+		if (process.env.CUADRIVER_SOCKET) fullArgs.push("--socket", process.env.CUADRIVER_SOCKET);
+		const result = await execFileAsync(cli, fullArgs, {
 			signal: options?.signal,
 			timeout: options?.timeout ?? 15_000,
 			maxBuffer: 10 * 1024 * 1024,
@@ -307,15 +354,27 @@ export interface PermissionStatus {
  * Check if Accessibility and Screen Recording permissions are granted.
  */
 export async function checkPermissions(): Promise<PermissionStatus> {
-	try {
-		const { details } = await callTool("check_permissions", { prompt: false });
-		return {
-			accessibility: details.accessibility === true,
-			screenRecording: (details.screen_recording ?? details.screenRecording) === true,
-		};
-	} catch {
-		return { accessibility: false, screenRecording: false };
+	// After an update, 0.86 briefly answers permissions_pending while its
+	// permission gate warms up. Give that startup window a moment before
+	// reporting missing grants.
+	for (let waited = 0; waited <= 3_000; waited += 200) {
+		try {
+			const { details, isError, content } = await callTool("check_permissions", { prompt: false });
+			const text = content.map((part) => part.type === "text" ? part.text : "").join(" ");
+			if (isError && /permissions_pending|waiting for permissions/i.test(text)) {
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				continue;
+			}
+			return {
+				accessibility: details.accessibility === true,
+				screenRecording: (details.screen_recording ?? details.screenRecording) === true,
+			};
+		} catch (error) {
+			if (!/permissions_pending|waiting for permissions/i.test(error instanceof Error ? error.message : String(error))) break;
+			await new Promise((resolve) => setTimeout(resolve, 200));
+		}
 	}
+	return { accessibility: false, screenRecording: false };
 }
 
 /**

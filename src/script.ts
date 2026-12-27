@@ -1,4 +1,5 @@
 import { callTool, type CuaResult } from "./client.js";
+import { DEFAULT_SESSION as session } from "./protocol.js";
 import { sensitive } from "./decision-targets.js";
 import { sendButton } from "./guards.js";
 import { refuse } from "./native.js";
@@ -7,7 +8,6 @@ import { unsupported } from "./steps.js";
 import { isRecording } from "./trajectory.js";
 import { knownOffSpace, markUnverified, reconcileBlock, settleReads, withSettled } from "./windows.js";
 
-const session = `pi-cua-script-${process.pid}`;
 const shadowed = ["app", "sleep", "cua", "globalThis", "Function"];
 const AsyncFunction = (async () => {}).constructor as new (...args: string[]) => unknown;
 
