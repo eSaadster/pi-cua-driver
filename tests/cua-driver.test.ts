@@ -1629,6 +1629,63 @@ test("the X-run silent pause, in a cua_execute_goal waiting on Zen: that phase s
 	}
 });
 
+const originalFrame = { x: 60, y: 80, width: 800, height: 600 };
+const agentArea = { display_id: 42, x: -1920, y: 0, width: 1920, height: 1080 };
+
+function agentFrames(effect: string, after: object | undefined, returned: object | undefined = originalFrame) {
+	let phase = "initial";
+	replies.agent_display = ({ action }) => {
+		if (action === "remove") phase = "return";
+		return action === "list" ? { displays: [agentArea] } : agentArea;
+	};
+	replies.set_window_frame = () => {
+		phase = "moved";
+		return { effect };
+	};
+	replies.list_windows = () => ({ windows: [{ ...target, bounds: phase === "moved" ? after : phase === "return" ? returned : originalFrame }] });
+}
+
+test("agent screen trusts confirmed placement and checks the original frame after removal", async () => {
+	agentFrames("confirmed", undefined);
+	const moved = await execute("cua_agent_screen", { action: "move", ...target });
+	assert.equal(moved.details.effect, "confirmed");
+	assert.equal(requests.filter(({ name }) => name === "list_windows").length, 1);
+	const closed = await execute("cua_agent_screen", { action: "close" });
+	assert.match(textOf(closed), /original bounds/);
+	assert.equal(closed.details.open, false);
+	assert.deepEqual(requests.slice(-2).map(({ name }) => name), ["agent_display", "list_windows"]);
+});
+
+test("agent screen confirms an inconclusive resize when actual bounds are on the virtual display", async () => {
+	agentFrames("unverifiable", { ...originalFrame, width: 820, x: -1850, y: 24 });
+	const moved = await execute("cua_agent_screen", { action: "move", ...target });
+	assert.equal(moved.details.effect, "confirmed");
+	assert.equal(requests.filter(({ name }) => name === "list_windows").length, 2);
+});
+
+test("agent screen never claims an unverified move or a return to different bounds", async () => {
+	agentFrames("unverifiable", originalFrame, { ...originalFrame, x: 90 });
+	const moved = await execute("cua_agent_screen", { action: "move", ...target });
+	assert.equal(moved.isError, true);
+	assert.equal(moved.details.effect, "unverifiable");
+	assert.equal(moved.details.open, true);
+	await execute("cua_agent_screen", { action: "move", ...target });
+	assert.equal(requests.filter(({ name }) => name === "set_window_frame").length, 1);
+	const closed = await execute("cua_agent_screen", { action: "close" });
+	assert.equal(closed.isError, true);
+	assert.equal(closed.details.open, false);
+	assert.deepEqual(closed.details.unverified_windows, [target]);
+});
+
+test("agent screen preserves the first frame when asked to move an already parked window", async () => {
+	agentFrames("confirmed", { ...originalFrame, x: -1850, y: 24 });
+	await execute("cua_agent_screen", { action: "move", ...target });
+	await execute("cua_agent_screen", { action: "move", ...target });
+	assert.equal(requests.filter(({ name }) => name === "set_window_frame").length, 1);
+	const closed = await execute("cua_agent_screen", { action: "close" });
+	assert.equal(closed.isError, undefined);
+});
+
 test("CLI fallback sends an explicit object if the socket is unavailable", async () => {
 	closeDaemonConnection();
 	server.close();

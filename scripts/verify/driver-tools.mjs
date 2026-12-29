@@ -119,23 +119,31 @@ await scenario("find text: centre point and capture reach the click", async () =
 
 await scenario("agent screen: fits the window, reuses one display and cleans up", async () => {
 	const displays = [];
+	const framesByWindow = new Map();
+	const sibling = { ...window, window_id: 3 };
 	let looks = 0;
+	handlers.list_windows = () => ({ windows: [window, sibling].map((w) => ({ ...w, bounds: framesByWindow.get(w.window_id) ?? w.bounds })) });
 	handlers.agent_display = ({ action, display_id, width, height }) => {
 		if (action === "create") { displays.push({ display_id: 7, x: 4000, y: 0, width: width ?? 1, height: height ?? 1 }); return { ...displays[0], x: 9000 }; }
-		if (action === "remove") { assert.equal(display_id, 7); displays.length = 0; return {}; }
+		if (action === "remove") { assert.equal(display_id, 7); displays.length = 0; framesByWindow.clear(); return {}; }
 		if (displays[0] && looks++ > 0) displays[0].x = 5000;
 		return { displays };
 	};
-	handlers.set_window_frame = () => ({});
-	await run("cua_agent_screen", { action: "move", ...target });
-	await run("cua_agent_screen", { action: "move", ...target });
+	handlers.set_window_frame = ({ window_id, x, y, width, height }) => {
+		framesByWindow.set(window_id, { x, y, width, height });
+		return { effect: "unverifiable" };
+	};
+	assert.equal((await run("cua_agent_screen", { action: "move", ...target })).details.effect, "confirmed");
+	assert.equal((await run("cua_agent_screen", { action: "move", ...target, window_id: 3 })).details.effect, "confirmed");
 	const frames = sent.filter((call) => call.name === "set_window_frame").map((call) => call.args);
+	assert.equal(frames.length, 2);
 	assert.ok(frames.every((frame) => frame.x >= 5000 && frame.x + frame.width <= 6920 && frame.height === 700));
 	assert.equal(sent.filter((call) => call.args.action === "create").length, 1);
-	await run("cua_agent_screen", { action: "close" });
+	assert.ok(!(await run("cua_agent_screen", { action: "close" })).isError);
 	assert.equal(displays.length, 0);
 	handlers.set_window_frame = () => ({ isError: true, text: "refused" });
 	assert.ok((await run("cua_agent_screen", { action: "move", ...target })).isError);
+	assert.ok(!(await run("cua_agent_screen", { action: "close" })).isError);
 	assert.equal(displays.length, 0);
 });
 

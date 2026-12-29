@@ -78,7 +78,7 @@ Check the intended change, not the success flag: in the `cua_run_steps` reply's 
 
 - Launch only requested apps; use `cua_launch_app({bundle_id, urls:[url]})` for a browser window. Avoid `open`, `osascript activate`, `cliclick`, global input events and focus or tab shortcuts (⌘L, ⌘⇧G, ⌘1-9, ⌘], ⌘[).
 - Run a menu command with `cua_invoke_menu({pid, window_id, path:["File","New Window"]})`, also when a background context menu is refused. The app may come forward for a moment, so the tool waits for the user to be idle; if it says they are busy, tell them. A wrong path lists the items at that level. Never use it to send.
-- When the user wants the work off their screen, `cua_agent_screen({action:"move", pid, window_id})` puts the window on a virtual display. Always finish with `{action:"close"}`, also after a failure: it returns the windows.
+- With consent, use `cua_agent_screen` to move a window off-screen. Always close it, even if placement was unverified. Check the close reply for any unverified window returns.
 - On minimized windows prefer a direct AX write or button press; Return and Space can fail silently.
 - Get explicit authorization before destructive actions, quitting an app or changing foreground focus, also in batches and replays.
 - For permission or daemon errors, run `/cua-status` and check Accessibility and Screen Recording in System Settings → Privacy & Security.

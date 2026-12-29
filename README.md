@@ -199,7 +199,7 @@ These tools need a driver that offers the matching native tool (tested against c
 - `cua_invoke_menu` runs one menu command by path and returns the window's tree. The app can come forward for a moment, so the call waits until the user has been idle for 3 s and is refused if they are busy. With `PI_CUA_FOREGROUND=ask` or `never` it needs `delivery_mode:"foreground"`. Commands named Send, Post, Publish or Submit are refused.
 - `cua_run_script` runs JavaScript in the driver's sandbox against one window. The extension replaces the driver's API with a smaller one: controls are addressed by role and name, each match is checked before input, and sends, Return, line breaks and sensitive controls are refused. The model check covers these rules.
 - `cua_find_text` returns recognised text with click points and sends no image to the model. It needs cua-driver's optional perception extension, whose icon model is AGPL-3.0. The extension never installs it.
-- `cua_agent_screen` moves a window to a virtual display and returns it on `close` or when the Pi session ends.
+- With consent, `cua_agent_screen` moves a window to a virtual display. It checks the window’s bounds if the driver cannot confirm placement. Close the screen even if the move was unverified. On `close` or session shutdown, the driver restores the windows and Pi reports any returns it cannot verify.
 - `cua_launch_app` with a web URL waits for that page, up to 5 s, before it returns the tree. After a redirect to another site it returns within about 2 s.
 - A read that the driver cut short says so, because a control missing from it may still exist.
 

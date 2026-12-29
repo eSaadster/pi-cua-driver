@@ -962,7 +962,15 @@ export default function cuaDriverExtension(pi: ExtensionAPI): void {
 		} catch (error) {
 			ctx.ui.notify(`Check the CUA recorder: ${error}`, "warning");
 		}
-		await closeAgentScreen().catch((error) => ctx.ui.notify(`Check the agent screen: ${error}`, "warning"));
+		try {
+			const closed = await closeAgentScreen();
+			if (closed.isError) {
+				const message = closed.content.find((part) => part.type === "text");
+				ctx.ui.notify(`Check the agent screen: ${message?.text ?? "cleanup could not be confirmed"}`, "warning");
+			}
+		} catch (error) {
+			ctx.ui.notify(`Check the agent screen: ${error}`, "warning");
+		}
 		// Release our connection without stopping the shared daemon.
 		clearSnapshots();
 		closeDaemonConnection();
