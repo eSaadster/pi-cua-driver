@@ -43,6 +43,9 @@
       "./skills"
     ]
   },
+  "dependencies": {
+    "@silvia-odwyer/photon-node": "0.3.4"
+  },
   "peerDependencies": {
     "@mariozechner/pi-ai": "*",
     "@mariozechner/pi-coding-agent": "*",

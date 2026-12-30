@@ -1,3 +1,4 @@
+import { discardVisual } from "./escalate.js";
 import { callTool, type CuaResult } from "./client.js";
 import { DEFAULT_SESSION as session } from "./protocol.js";
 import { sensitive } from "./decision-targets.js";
@@ -118,6 +119,7 @@ export async function runScript(params: { pid: number; window_id: number; script
 	} catch (error) {
 		return refuse(`The script does not parse, so nothing ran: ${error instanceof Error ? error.message : error}`);
 	}
+	discardVisual();
 	progress?.("driver running the script");
 	let result: CuaResult;
 	try {

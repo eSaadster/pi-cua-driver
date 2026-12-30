@@ -13,7 +13,7 @@ import { callTool, getDaemonStatus, resetCliProbes, waitForDaemon, type CuaResul
 import * as slack from "./fixtures/slack-dm-0.76.7.js";
 import { closeDaemonConnection } from "../src/daemon.js";
 import { clearSnapshots } from "../src/windows.js";
-import { setIdleProbe } from "../src/escalate.js";
+import { beginVisual, guardDelivery, setIdleProbe, userIdle } from "../src/escalate.js";
 
 const dir = await mkdtemp("/tmp/pi-cua-test-");
 const path = join(dir, "driver.sock");
@@ -42,6 +42,7 @@ let failAt = 0;
 let afterAction: (name: string) => void = () => {};
 let tokenSnapshots = false;
 let mockScreenshots = false;
+let mockPng = "AA==";
 let beforeRead = () => {};
 let holdRead: Promise<void> | undefined;
 let failedFusedStep = false;
@@ -104,7 +105,7 @@ const server = createServer((socket) => {
 			isError: failed,
 			content: [
 				{ type: "text", text: failed ? "AX write failed" : ax ? currentTree : "OK" },
-				...(ax && mockScreenshots && request.args.include_screenshot !== false ? [{ type: "image", mimeType: "image/png", data: "AA==" }] : []),
+				...(ax && mockScreenshots && request.args.include_screenshot !== false ? [{ type: "image", mimeType: "image/png", data: mockPng }] : []),
 			],
 			structuredContent: replies[request.name]?.(request.args) ?? responses[request.name] ?? { name: request.name },
 		};
@@ -172,6 +173,7 @@ beforeEach(() => {
 	holdRead = undefined;
 	tokenSnapshots = false;
 	mockScreenshots = false;
+	mockPng = "AA==";
 	failedFusedStep = false;
 	lostFusedReply = false;
 	lostRunSteps = false;
@@ -405,6 +407,7 @@ test("recording captures pre-action selectors and /cua-run remaps changed IDs wi
 
 test("replay compiles consecutive field writes into one run_steps request on one fresh snapshot", async () => {
 	tokenSnapshots = true;
+	replies.run_steps = () => ({ ok: true, steps: [{ ok: true }, { ok: true }], observation: { ok: true, state: snapshot() } });
 	const path = join(dir, ".pi", "cua-trajectories", "two-fields");
 	await mkdir(path, { recursive: true });
 	await writeFile(join(path, "skill.json"), JSON.stringify({ version: 1, steps: [
@@ -427,6 +430,32 @@ test("replay compiles consecutive field writes into one run_steps request on one
 	assert.equal(timings.stages.compact, undefined);
 });
 
+test("replay hands a complete post-write snapshot to only the next click, otherwise scans again", async () => {
+	tokenSnapshots = true;
+	const path = join(dir, ".pi", "cua-trajectories", "handoff");
+	await mkdir(path, { recursive: true });
+	const identity = { bundle_id: "test.app", window_title: "Form" };
+	await writeFile(join(path, "skill.json"), JSON.stringify({ version: 1, steps: [
+		...["A", "B"].map(title => ({ ...identity, tool: "cua_set_value", selector: { role: "AXTextField", title }, args: { value: title } })),
+		{ ...identity, tool: "cua_click", selector: { role: "AXButton", title: "Next" }, args: {} },
+	] }));
+	currentTree = '[1] AXTextField "A"\n[2] AXTextField "B"\n[3] AXButton "Next"';
+	for (const extra of [{}, { truncated: true }, { on_current_space: false }, { tree_diff: "no change since s00000003" },
+		{ tree_markdown: '[6] AXButton "Other"' }, { window_id: 201 }, { snapshot_id: "s00000003" }]) {
+		clearSnapshots();
+		requests.length = 0;
+		replies.run_steps = () => ({ ok: true, steps: [{ ok: true }, { ok: true }], observation: { ok: true, state: { ...snapshot(), tree_markdown: '[9] AXButton "Next"', ...extra } } });
+		const result = await execute("cua_replay_trajectory", { path });
+		assert.equal(result.details.completed, 3);
+		const reuse = Object.keys(extra).length === 0;
+		assert.equal(requests.filter(r => r.name === "get_window_state").length, reuse ? 1 : 2);
+		assert.equal(requests.at(-1)?.args.element_token, reuse ? "s00000004:9" : "s00000005:3");
+	}
+	replies.run_steps = () => ({ ok: true, steps: [{ ok: true }] });
+	await assert.rejects(execute("cua_replay_trajectory", { path }), /not confirmed/);
+	assert.equal(requests.at(-1)?.name, "run_steps");
+});
+
 test("query returns only matching controls and does not expose unpruned raw text", async () => {
 	const result = await execute("cua_get_accessibility_tree", { ...target, query: "Search" });
 	assert.equal(requests[0].args.query, undefined);
@@ -438,6 +467,9 @@ test("query returns only matching controls and does not expose unpruned raw text
 test("recording rejects switching ownership and refuses to save unnamed targets", async () => {
 	const path = join(dir, "unnamed");
 	await execute("cua_set_recording", { enabled: true, output_dir: path });
+	mockScreenshots = true;
+	setIdleProbe(async () => 10_000);
+	await execute("cua_screenshot", target);
 	await execute("cua_click", { ...target, x: 13, y: 17 });
 	const result = await execute("cua_set_recording", { enabled: false });
 	assert.match(JSON.stringify(result.content), /No semantic skill saved/);
@@ -655,6 +687,39 @@ test("approved nested action fuses observation and caches its successor token", 
 	assert.deepEqual(requests.at(-1)?.args, { ...target, element_token: "s00000002:9" });
 });
 
+test("ordered goals wait natively for absent, named successors and verify the final tree", async () => {
+	const goal = { ...prepareTokenGoal(), ordered: true };
+	goal.allow.push({ action: "press", target: { role: "AXButton", title: "Next" } });
+	const hints: unknown[] = [];
+	replies.run_steps = ({ steps }) => {
+		hints.push((steps as { expect?: unknown }[])[0].expect);
+		currentTree = hints.length === 1 ? '[7] AXButton "Next"' : tokenDone;
+		return { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } };
+	};
+	assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
+	assert.deepEqual(hints, [[{ role: "button", name: "Next", timeout_ms: 550 }], [{ role: "statictext", name: "Done", timeout_ms: 550 }]]);
+	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps", "run_steps"]);
+});
+
+test("ordered expect timeout stops with the new tree, without replaying or acting on a partial match", async () => {
+	const goal = { ...prepareTokenGoal(), ordered: true };
+	replies.run_steps = () => ({ ok: false, steps: [{ ok: false, phase: "expect" }], observation: { ok: true, state: { ...snapshot(), tree_markdown: '[6] AXStaticText "Done later" = "Done later"' } } });
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.attempted_unverified, true);
+	assert.equal(result.details.completed, 0);
+	assert.match(String(result.details.tree_markdown), /Done later/);
+	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps"]);
+});
+
+test("ordered goals keep value checks local, even if the title already matches", async () => {
+	const goal = { ...prepareTokenGoal(), ordered: true, done: { target: { role: "AXTextField", title: "City" }, value: "Paris" } };
+	afterAction = () => { currentTree = '[6] AXTextField "City" = "London"'; };
+	beforeRead = () => { if (requests.length > 1) currentTree = '[6] AXTextField "City" = "Paris"'; };
+	assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
+	assert.equal((requests[1].args.steps as { expect?: unknown }[])[0].expect, undefined);
+	assert.equal(requests[2].name, "get_window_state");
+});
+
 test("denied nested action never reaches the driver; a failed fused step never retries", async () => {
 	const goal = prepareTokenGoal();
 	const denied = await execute("cua_execute_goal", goal, { async executeTool() {
@@ -811,6 +876,93 @@ test("an incomplete fused reply after mutation is not retried or sent through th
 	assert.deepEqual(mutations, ["click"]);
 	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
 	assert.equal(await readFile(join(dir, "calls"), "utf8"), cliBefore);
+});
+
+test("pixel input requires the latest matching visual, survives no intervening input, and checks HID activity", async () => {
+	mockScreenshots = true;
+	snapshotExtra = { capture_id: "cap" };
+	let idle: number | undefined = 10_000;
+	setIdleProbe(async () => idle);
+	const click = { ...target, x: 5, y: 4, capture_id: "cap" };
+	const look = () => execute("cua_screenshot", target);
+	assert.equal((await execute("cua_click", click)).details.dispatched, false);
+	for (const mismatch of [{ window_id: 201 }, { capture_id: "stale" }]) {
+		await look();
+		assert.equal((await execute("cua_click", { ...click, ...mismatch })).details.dispatched, false);
+	}
+	for (idle of [0, undefined]) {
+		await look();
+		assert.match(textOf(await execute("cua_click", click)), /user activity/);
+	}
+	idle = 10_000;
+	await look();
+	await execute("cua_scroll", { ...target, direction: "down" });
+	assert.equal((await execute("cua_click", click)).details.dispatched, false);
+	await look();
+	assert.equal((await execute("cua_click", click)).isError, false);
+	assert.equal((await execute("cua_click", click)).details.dispatched, false);
+	assert.equal(requests.filter(r => r.name === "click").length, 1);
+});
+
+test("an idle user can still have interrupted a stale observation; a pending OCR result cannot renew it", async () => {
+	setIdleProbe(async () => 4_000);
+	assert.equal(await userIdle(undefined, performance.now() - 5_000), false);
+	assert.equal(await userIdle(undefined, performance.now() - 1_000), true);
+	const finish = beginVisual(target.pid, target.window_id);
+	await guardDelivery([target]);
+	finish("old");
+	assert.match(String(await guardDelivery([{ ...target, x: 2, y: 4, capture_id: "old" }])), /fresh screenshot/);
+});
+
+test("busy user blocks explicit foreground and multi-step pixel input before dispatch, never background AX", async () => {
+	let probes = 0;
+	setIdleProbe(async () => { probes++; return 0; });
+	await execute("cua_get_window_state", target);
+	const args = { ...target, element_index: 4 };
+	await execute("cua_click", args);
+	assert.equal(probes, 0);
+	assert.equal((await execute("cua_click", { ...args, delivery_mode: "foreground" })).details.dispatched, false);
+	const steps = [{ tool: "click", args }];
+	assert.equal((await execute("cua_run_steps", { ...target, steps, foreground_fallback: true })).details.dispatched, false);
+	assert.equal((await execute("cua_run_steps", { ...target, steps: [...steps, { tool: "click", args: { x: 1, y: 3 } }] })).details.dispatched, false);
+	assert.equal(probes, 2);
+	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "click"]);
+});
+
+test("regional screenshots return only the requested pixels at corners and interior, never the source on failure", async () => {
+	const { PhotonImage } = await import("@silvia-odwyer/photon-node");
+	mockScreenshots = true;
+	// 10×8 RGB gradient, red = x*20, green = y*20.
+	mockPng = "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAICAIAAABPmPnhAAAAF0lEQVR4nGNkYAgQYWDAhVhABG4wdKUBQfcBrkogFIcAAAAASUVORK5CYII=";
+	snapshotExtra = { screenshot_png_b64: mockPng, capture_id: "cap" };
+	for (const [x, y] of [[0, 0], [1, 4], [7, 6]]) {
+		const region = { x, y, width: 3, height: 2 };
+		const result = await execute("cua_screenshot", { ...target, region });
+		assert.ok(!JSON.stringify(result).includes(mockPng));
+		assert.deepEqual(result.details.region, region);
+		assert.equal(requests.at(-1)?.args.region, undefined);
+		const image = result.content.find(p => p.type === "image")!;
+		const crop = PhotonImage.new_from_byteslice(Buffer.from(image.data, "base64"));
+		try {
+			assert.deepEqual([crop.get_width(), crop.get_height()], [3, 2]);
+			assert.deepEqual([...crop.get_raw_pixels().slice(0, 4)], [20*x, 20*y, 80, 255]);
+		} finally { crop.free(); }
+	}
+	const bad = await execute("cua_screenshot", { ...target, region: { x: 8, y: 7, width: 3, height: 2 } });
+	assert.ok(bad.isError && !JSON.stringify(bad).includes(mockPng));
+	assert.equal(bad.content.some(p => p.type === "image"), false);
+});
+
+test("regional text keeps window coordinates and excludes even partially out-of-region labels", async () => {
+	snapshotExtra = { capture_id: "cap" };
+	replies.parse_visual_regions = () => ({ regions: [
+		{ text: "Inside", x: 10, y: 20, width: 8, height: 6 },
+		{ text: "Outside", x: 9, y: 20, width: 8, height: 6 },
+	] });
+	const result = await execute("cua_find_text", { ...target, region: { x: 10, y: 20, width: 8, height: 6 } });
+	assert.deepEqual(result.details.regions, [{ text: "Inside", x: 14, y: 23 }]);
+	assert.equal(result.details.capture_id, "cap");
+	assert.doesNotMatch(JSON.stringify(result), /Outside/);
 });
 
 test("modern capability opts out of screenshots on cold and warm AX reads only", async () => {
@@ -1118,6 +1270,18 @@ test("X-run 10:20: click Profile, wait for the pinned post and read it in one cu
 		assert.equal(textOf(result).split("\n").slice(2).join("\n"), `pid=100 window_id=200 snapshot=s000000b0 query=Pinned ax_role=observation\n${shows
 			? 'AXGroup "Timeline: Ada’s posts"\n  [97] AXGroup "Pinned Ada @ada Oct 27 I shrank Islamabad into a tiny planet you can walk around in your browser"'
 			: "(no matching AX controls)"}`);
+	}
+});
+
+test("the next named target supplies the wait only on the same window with a nonzero timeout", async () => {
+	for (const [args, timeout_ms, quiet] of [[{}, 500, true], [{ window_id: 201 }, 500, false], [{ nth: 1 }, 500, false], [{}, 0, false]] as const) {
+		await execute("cua_run_steps", { ...target, steps: [
+			{ tool: "click", args: { role: "link", name: "Profile" } },
+			{ tool: "click", args: { role: "button", name: "Details", ...args }, timeout_ms },
+		] });
+		const wire = requests.at(-1)?.args.steps as { args: Record<string, unknown> }[];
+		assert.equal(wire[0].args.post_action_wait, quiet ? "none" : undefined);
+		assert.equal(wire[1].args.post_action_wait, undefined);
 	}
 });
 

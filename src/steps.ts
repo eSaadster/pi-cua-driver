@@ -6,7 +6,7 @@ import { attachTimings, recordTiming, withTimings } from "./metrics.js";
 import { runStepsQuiet } from "./pacing.js";
 import { stepLabel, type Progress } from "./progress.js";
 import { beforeOf, changeSince, inputBlock, isRecording, liveIndex, mutatingTools, otherTarget, wireArgs } from "./trajectory.js";
-import { escalatable, foregroundPolicy, learnedForeground, rememberForeground, rung, userIdle } from "./escalate.js";
+import { escalatable, foregroundPolicy, guardDelivery, learnedForeground, rememberForeground, rung, userIdle } from "./escalate.js";
 import { confirmSpace, knownOffSpace, markUnverified, readWindow, reconcileBlock, recordRead, settleReads, snapshotOf, unverifiedReason, wideElements, withNotes, withSettled } from "./windows.js";
 
 type Args = Record<string, unknown>;
@@ -84,12 +84,17 @@ async function runStepsInner(params: RunSteps, signal?: AbortSignal, progress?: 
 	if (!escalated && rest.delivery_mode !== "foreground" && foregroundPolicy() === "idle" && !sends.length) {
 		let known = false;
 		for (const [i, role] of listed.entries()) known ||= !!role && escalatable.has(steps[i].tool) && await learnedForeground(pid, steps[i].tool, role.role, before.offSpace, signal);
-		if (known && await userIdle(signal)) {
+		if (known && await userIdle(signal, before.observedAt)) {
 			const direct = await runStepsInner({ ...params, delivery_mode: "foreground" }, signal, progress, true);
 			const text = direct.content.find((part) => part.type === "text");
 			return { ...direct, content: [{ type: "text", text: `Sent in the foreground: background input to this control type has not worked in this app before (~/.pi/cua-routes.json).\n${text?.type === "text" ? text.text : ""}` }] };
 		}
 	}
+	const interrupted = await guardDelivery(stepArgs.map(args => ({
+		...args, ...(rest.delivery_mode === "foreground" && { delivery_mode: "foreground" }),
+		...(rest.foreground_fallback && { foreground_fallback: true }),
+	})), signal, escalated);
+	if (interrupted) return error(interrupted, { dispatched: false });
 	const shown = typeof observe?.query === "string" && observe.query.trim() ? observe.query.trim() : undefined;
 	const { query: _query, ...observed } = observe ?? {};
 	const observation: Args | undefined = observe === null ? undefined
@@ -182,7 +187,7 @@ async function runStepsInner(params: RunSteps, signal?: AbortSignal, progress?: 
 	if (settledRead) out = withSettled({ ...out, content: [] }, settledRead);
 	const failedAt = failed ? reported.indexOf(failed) : -1;
 	const remaining = failedAt >= 0 ? steps.slice(failedAt) : [];
-	if (failed?.phase === "expect" && !escalated && !reconcileBlock(pid) && remaining.slice(1).every((step) => step.args?.element_index === undefined)) {
+	if (failed?.phase === "expect" && !escalated && stepArgs[failedAt]?.x === undefined && stepArgs[failedAt]?.y === undefined && !reconcileBlock(pid) && remaining.slice(1).every((step) => step.args?.element_index === undefined)) {
 		await readWindow(pid, window_id, signal, { query: queryBefore });
 		const first = { ...(remaining[0].args ?? {}) };
 		const index = first.element_index === undefined ? undefined : listed[failedAt] && liveIndex(pid, window_id, listed[failedAt]!);
@@ -192,7 +197,7 @@ async function runStepsInner(params: RunSteps, signal?: AbortSignal, progress?: 
 			const head = `Step ${failedAt + 1}'s expectation was not met and the window did not change (same title and controls).`;
 			if (step === "ask") {
 				lines.push(`${head} Ask the user before one foreground retry; do not repeat it in the background.`);
-			} else if (!await userIdle(signal)) {
+			} else if (!await userIdle(signal, before.observedAt)) {
 				lines.push(`${head} It was not re-sent in the foreground because the user is using the keyboard or mouse. Tell the user, or try once more later.`);
 			} else {
 				if (index !== undefined) first.element_index = index;

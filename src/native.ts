@@ -1,14 +1,15 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { callTool, type CuaResult } from "./client.js";
 import { DEFAULT_SESSION as session } from "./protocol.js";
-import { foregroundPolicy, userIdle } from "./escalate.js";
+import { beginVisual, discardVisual, foregroundPolicy, guardDelivery, userIdle } from "./escalate.js";
 import type { Progress } from "./progress.js";
+import { validRegion, type Region } from "./region.js";
 import { unsupported } from "./steps.js";
 import { isRecording } from "./trajectory.js";
 import { isUnverified, knownOffSpace, markUnverified, onClear, reconcileBlock, settleReads, windowsFor, withSettled } from "./windows.js";
 
 type Args = Record<string, unknown>;
-interface Rect { x: number; y: number; width: number; height: number }
+type Rect = Region;
 
 export function refuse(text: string): CuaResult {
 	return { content: [{ type: "text", text }], details: { error: text, dispatched: false }, isError: true };
@@ -37,6 +38,10 @@ export async function invokeMenu(params: { pid: number; window_id: number; path:
 		if (policy !== "idle") return refuse("Not sent: a menu command can bring the app forward for a moment, and PI_CUA_FOREGROUND does not allow that without the user. Ask the user, then pass delivery_mode:\"foreground\".");
 		progress?.("waiting until the user is idle");
 		if (!await userIdle(signal)) return refuse("Not sent: a menu command can bring the app forward for a moment, and the user is using the keyboard or mouse. Tell the user, or try once more later.");
+		discardVisual();
+	} else {
+		const interrupted = await guardDelivery([params], signal);
+		if (interrupted) return refuse(interrupted);
 	}
 	progress?.(`choosing ${path.join(" > ")}`);
 	let result: CuaResult;
@@ -53,8 +58,10 @@ export async function invokeMenu(params: { pid: number; window_id: number; path:
 	return withSettled(result, read, [`Chose ${path.join(" > ")}. If it opened another window, find it with cua_list_windows.`]);
 }
 
-export async function findText(params: { pid: number; window_id: number; query?: string; min_confidence?: number }, signal?: AbortSignal): Promise<CuaResult> {
-	const { pid, window_id, query, min_confidence = 0.4 } = params;
+export async function findText(params: { pid: number; window_id: number; query?: string; region?: Region; min_confidence?: number }, signal?: AbortSignal): Promise<CuaResult> {
+	const { pid, window_id, query, region: area, min_confidence = 0.4 } = params;
+	if (area !== undefined && !validRegion(area)) return refuse("Invalid window pixel region.");
+	const finish = beginVisual(pid, window_id);
 	const shot = await callTool("get_window_state", { pid, window_id, include_accessibility_tree: false, session }, { signal, timeout: 15_000, raw: true });
 	if (shot.isError) return shot;
 	const capture_id = shot.details.capture_id;
@@ -73,7 +80,8 @@ export async function findText(params: { pid: number; window_id: number; query?:
 	const found = (parsed.details.regions as Args[]).flatMap((region) => {
 		const rect = rectOf(region.bounds) ?? rectOf(region.rect) ?? rectOf(region);
 		const text = [region.text, region.label, region.content].find((part): part is string => typeof part === "string" && !!part.trim());
-		if (!rect || !text || needles.length && !needles.some((needle) => text.toLowerCase().includes(needle))) return [];
+		if (!rect || rect.width <= 0 || rect.height <= 0 || !text || needles.length && !needles.some((needle) => text.toLowerCase().includes(needle))) return [];
+		if (area && (rect.x < area.x || rect.y < area.y || rect.x + rect.width > area.x + area.width || rect.y + rect.height > area.y + area.height)) return [];
 		return [{ text: text.replace(/\s+/g, " ").trim().slice(0, 240), x: Math.floor(rect.x + rect.width / 2), y: Math.floor(rect.y + rect.height / 2) }];
 	});
 	const shown = found.slice(0, 64);
@@ -81,6 +89,7 @@ export async function findText(params: { pid: number; window_id: number; query?:
 		? `Text on screen with its centre in window pixels. To click one, pass its x and y with capture_id:"${capture_id}" and session:"${session}" to cua_click, once, then look again.`
 		: `No recognised text${query ? ` matches "${query}"` : ""}.`;
 	const cut = found.length > shown.length ? [`[${found.length - shown.length} more. Use query to narrow the result.]`] : [];
+	if (shown.length) finish(capture_id);
 	return reply([head, ...shown.map(({ text, x, y }) => `${JSON.stringify(text)} x=${x} y=${y}`), ...cut].join("\n"), { pid, window_id, capture_id, session, regions: shown, total: found.length });
 }
 
@@ -175,6 +184,7 @@ export async function closeAgentScreen(signal?: AbortSignal): Promise<CuaResult>
 
 export async function agentScreen(params: { action: "move" | "close"; pid?: number; window_id?: number }, signal?: AbortSignal): Promise<CuaResult> {
 	const { action, pid, window_id } = params;
+	discardVisual();
 	if (action === "close") return closeAgentScreen(signal);
 	if (pid === undefined || window_id === undefined) return refuse("move needs pid and window_id.");
 	const listed = await callTool("list_windows", { pid }, { signal });

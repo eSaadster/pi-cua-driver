@@ -8,9 +8,9 @@ import { Value } from "@sinclair/typebox/value";
 import type { AXNode, Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import { callTool, type CuaResult } from "./client.js";
-import { isUnverified, knownOffSpace, markUnverified, onClear, readWindow, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, settleReads, snapshotOf, snapshotToken, wideElements, windowsFor, withSettled } from "./windows.js";
+import { isUnverified, knownOffSpace, markUnverified, onClear, readSequence, readWindow, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, settleReads, snapshotOf, snapshotToken, wideElements, windowsFor, withSettled } from "./windows.js";
 import { fallbackBlock, noteFallback, noteInput, sendBlock, wouldSend } from "./guards.js";
-import { type Change, escalatable, forgetForeground, foregroundPolicy, learnedForeground, rememberForeground, rung, userIdle } from "./escalate.js";
+import { type Change, discardVisual, escalatable, forgetForeground, foregroundPolicy, guardDelivery, learnedForeground, rememberForeground, rung, userIdle } from "./escalate.js";
 import { goalObservation, type GoalObservation } from "./goal-observation.js";
 import { maxCandidates, pickDecision } from "./decision.js";
 import { attachTimings, timed, withTimings } from "./metrics.js";
@@ -132,23 +132,28 @@ function actionMatches(goal: GoalObservation, name: string, args: Args): boolean
 async function fusedAction(goal: GoalObservation, token: string, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
 	const { pid, window_id, tool, value } = goal;
 	goal.dispatched = true;
+	discardVisual();
 	let result: CuaResult;
 	try {
 		result = await callTool("run_steps", {
 			pid, window_id,
-			steps: [{ tool, args: { pid, window_id, element_token: token, post_action_wait: "none", ...(value !== undefined && { value }) } }],
+			steps: [{ tool, args: { pid, window_id, element_token: token, post_action_wait: "none", ...(value !== undefined && { value }) },
+				...(goal.expect && { expect: [goal.expect] }) }],
 			observe: { include_screenshot: false, since: null, ...(goal.requireComplete && { max_elements: wideElements }) },
 		}, options);
 	} catch (error) {
 		markUnverified(pid, tool, knownOffSpace(pid), { windowId: window_id, index: goal.element_index, reason: "lost" });
 		throw error;
 	}
-	if (result.isError) return result;
 	const { steps, observation } = result.details as {
-		steps?: { ok?: boolean; message?: string }[];
+		steps?: { ok?: boolean; message?: string; phase?: string }[];
 		observation?: { ok?: boolean; state?: Record<string, unknown> };
 	};
-	if (result.details.ok === false || !Array.isArray(steps) || steps.length !== 1 || steps[0]?.ok !== true) {
+	// Only the post-action check failed. Never resend the mutation: inspect
+	// its observation locally (or perform one recovery read if missing).
+	goal.expectMissed = !!goal.expect && Array.isArray(steps) && steps.length === 1 && steps[0]?.ok === false && steps[0].phase === "expect";
+	if (result.isError && !goal.expectMissed) return result;
+	if (!goal.expectMissed && (result.details.ok === false || !Array.isArray(steps) || steps.length !== 1 || steps[0]?.ok !== true)) {
 		return actionError(steps?.[0]?.message || "Driver did not confirm the fused action.");
 	}
 	const state = observation?.state;
@@ -160,6 +165,7 @@ async function fusedAction(goal: GoalObservation, token: string, options: { sign
 			goal.snapshotId = typeof state.snapshot_id === "string" ? state.snapshot_id : undefined;
 		}
 	}
+	if (goal.expectMissed) return { content: [{ type: "text", text: "Action dispatched; expected control not verified." }], details: { attempted_unverified: true } };
 	const details = { completed: 1 };
 	return { content: [{ type: "text", text: "Driver completed one action." }], details, structuredContent: details };
 }
@@ -176,7 +182,9 @@ export function otherTarget(listed: Selector | undefined, index: number | undefi
 	return `⚠ The driver acted on [${index}] ${hit[1]}${hit[2] ? ` "${hit[2]}"` : ""}, but your last read listed [${index}] as ${listed.role} "${name}". The rows moved under that index, so this may have hit another control. It is treated as unverified: check the window title and the tree below before any further input, and do not type or send until they show the target you meant.`;
 }
 
-async function dispatch(name: string, wire: Args, options: { signal?: AbortSignal; timeout?: number }, args: Args = wire): Promise<CuaResult> {
+async function dispatch(name: string, wire: Args, options: { signal?: AbortSignal; timeout?: number }, args: Args = wire, idleChecked = false): Promise<CuaResult> {
+	const interrupted = await guardDelivery([args], options.signal, idleChecked);
+	if (interrupted) return actionError(interrupted);
 	const mutating = mutatingTools.has(name) && typeof wire.pid === "number";
 	const target = { windowId: typeof wire.window_id === "number" ? wire.window_id : undefined, index: typeof args.element_index === "number" ? args.element_index : undefined };
 	const listed = mutating && target.windowId !== undefined && target.index !== undefined ? recordedSelector(wire.pid as number, target.windowId, target.index) : undefined;
@@ -201,11 +209,11 @@ async function dispatch(name: string, wire: Args, options: { signal?: AbortSigna
 }
 
 export const composite = new AsyncLocalStorage<true>();
-export interface Before { title?: string; signature?: string; loose?: string; listed?: Selector; offSpace: boolean }
+export interface Before { observedAt?: number; title?: string; signature?: string; loose?: string; listed?: Selector; offSpace: boolean }
 
 export function beforeOf(pid: unknown, window: unknown, index?: unknown): Before {
 	const snap = typeof pid === "number" && typeof window === "number" ? snapshotOf(pid, window) : undefined;
-	return { title: snap?.windowTitle, signature: snap?.signature, loose: snap?.loose, listed: typeof index === "number" ? snap?.selectors.get(index) : undefined, offSpace: typeof pid === "number" && knownOffSpace(pid) };
+	return { observedAt: snap?.observedAt, title: snap?.windowTitle, signature: snap?.signature, loose: snap?.loose, listed: typeof index === "number" ? snap?.selectors.get(index) : undefined, offSpace: typeof pid === "number" && knownOffSpace(pid) };
 }
 
 export function changeSince(before: Before, pid: number, window: number): Change {
@@ -255,14 +263,14 @@ async function foregroundRung(name: string, result: CuaResult, read: CuaResult, 
 	}
 	const unchanged = `The background ${name}${on} did not change the window (same title and controls).`;
 	if (step === "ask" || fallbackBlock(name, next)) return withSettled(result, read, [`${unchanged} ${askFirst(name)}`]);
-	if (!await userIdle(options.signal)) return withSettled(result, read, [`${unchanged} It was not repeated in the foreground because the user is using the keyboard or mouse. Tell the user, or try once more later; do not repeat the background ${name}.`]);
+	if (!await userIdle(options.signal, before.observedAt)) return withSettled(result, read, [`${unchanged} It was not repeated in the foreground because the user is using the keyboard or mouse. Tell the user, or try once more later; do not repeat the background ${name}.`]);
 	let wire: Args;
 	try {
 		({ wire } = wireArgs(next));
 	} catch {
 		return;
 	}
-	const second = await dispatch(name, wire, options, next);
+	const second = await dispatch(name, wire, options, next, true);
 	const sent = `${unchanged} The user was idle, so it was sent once more in the foreground (the driver fronts the window, acts, then restores the app that was in front).`;
 	if (second.isError) {
 		const why = second.content.find((part) => part.type === "text");
@@ -327,9 +335,9 @@ export async function performAction(name: string, args: Args, options: { signal?
 		const before = beforeOf(args.pid, args.window_id, args.element_index);
 		const role = routeRole(name, before);
 		if (canEscalate(name, args) && foregroundPolicy() === "idle" && !fallbackBlock(name, { ...args, delivery_mode: "foreground" }) &&
-			await learnedForeground(args.pid as number, name, role, before.offSpace, options.signal) && await userIdle(options.signal)) {
+			await learnedForeground(args.pid as number, name, role, before.offSpace, options.signal) && await userIdle(options.signal, before.observedAt)) {
 			const direct = { ...args, delivery_mode: "foreground" };
-			const first = await settled(name, await dispatch(name, wireArgs(direct).wire, options, direct), direct, before, options);
+			const first = await settled(name, await dispatch(name, wireArgs(direct).wire, options, direct, true), direct, before, options);
 			const still = !first.isError && isUnverified(first.details) && ["strict", "loose"].includes(changeSince(before, args.pid as number, args.window_id as number));
 			if (still) await forgetForeground(args.pid as number, name, role, before.offSpace, options.signal);
 			return withSettled(first, undefined, [`Sent in the foreground: a background ${name} on ${role === "key" ? "this app's window" : role} has not worked in this app before (~/.pi/cua-routes.json).${still ? " The window did not change this time either, so that route was dropped. Do not repeat it: tell the user." : ""}`]);
@@ -453,6 +461,8 @@ export async function replayLegacy(path: string, delay: number, validate: Valida
 	for (const [i, { tool, args }] of actions.entries()) {
 		signal?.throwIfAborted();
 		if (i && delay) await sleep(delay, undefined, { signal });
+		const interrupted = await guardDelivery([args], signal);
+		if (interrupted) throw new Error(`Legacy replay stopped at step ${i + 1}: ${interrupted}`);
 		let result: CuaResult;
 		try {
 			result = await callTool(tool, args, { signal, timeout: 60_000 });
@@ -513,8 +523,12 @@ async function replayInner(path: string, params: Record<string, string>, delay: 
 	// invalidates only what it can affect.
 	const windowCache = new Map<number, Awaited<ReturnType<typeof windows>>>();
 	let decisionAttempts = 0;
+	// One-shot handoff only, never a general cache of actionable indices.
+	let successor: { pid: number; window_id: number; seq: number; index: number; snapshotId: string } | undefined;
 	for (let i = 0; i < steps.length; i++) {
 		const step = steps[i];
+		const handoff = successor;
+		successor = undefined;
 		signal?.throwIfAborted();
 		if (i && delay) await sleep(delay, undefined, { signal });
 		progress?.(`step ${i + 1}/${steps.length}: ${stepLabel(step.tool, {})}`);
@@ -557,19 +571,36 @@ async function replayInner(path: string, params: Record<string, string>, delay: 
 					}, { signal }));
 					checkResult(batchResult);
 					const details = batchResult.details as { steps?: Array<{ ok?: boolean; message?: string }>; observation?: { ok?: boolean; state?: Record<string, unknown> } };
-					if (!Array.isArray(details.steps) || !details.steps.length || details.steps.some((entry) => entry?.ok !== true)) {
+					if (!Array.isArray(details.steps) || details.steps.length !== run.length || details.steps.some((entry) => entry?.ok !== true || isUnverified(entry)) || isUnverified(batchResult.details)) {
 						throw new Error(details.steps?.find((entry) => entry?.ok !== true)?.message ?? "Batched field write was not confirmed.");
 					}
 					const state = details.observation?.state;
 					if (details.observation?.ok && state?.pid === pid && state?.window_id === window_id) {
-						recordRead(pid, window_id, { details: state, content: [] }, {});
+						const read = recordRead(pid, window_id, { details: state, content: [] }, {});
+						const snap = snapshotOf(pid, window_id);
+						const next = steps[i + run.length];
+						if (next?.selector && next.bundle_id === step.bundle_id && next.window_title === step.window_title &&
+							!blockedTarget(next.selector) && !knownOffSpace(pid) && state.on_current_space !== false && !state.off_space_staleness &&
+							!state.truncated && read.diff === undefined && typeof state.tree_markdown === "string" &&
+							snap?.snapshotId && snap.snapshotId !== writeRead.details.snapshot_id &&
+							(!snap.windowTitle || !next.window_title || snap.windowTitle === next.window_title)) {
+							const hits = read.nodes.filter(node => node.index !== undefined && matchesSelector(node, next.selector!));
+							if (hits.length === 1 && actionable(hits[0]) && !blockedTarget(hits[0])) {
+								successor = { pid, window_id, seq: snap.seq, snapshotId: snap.snapshotId, index: hits[0].index! };
+							}
+						}
 					}
 					i += run.length - 1;
 					continue;
 				}
 			}
 			const args: Args = { ...step.args, pid };
-			if (step.selector) {
+			if (handoff && handoff.pid === pid && handoff.window_id === window_id && handoff.seq === readSequence() &&
+				snapshotOf(pid, window_id)?.snapshotId === handoff.snapshotId) {
+				args.window_id = window_id;
+				args.element_index = handoff.index;
+				args.snapshot_id = handoff.snapshotId;
+			} else if (step.selector) {
 				const { result, nodes } = await scanWindow(pid, window_id, signal);
 				checkResult(result);
 				args.window_id = window_id;

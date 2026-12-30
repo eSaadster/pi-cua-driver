@@ -6,6 +6,7 @@ interface WireStep {
 	tool?: unknown;
 	args?: unknown;
 	wait_for?: unknown;
+	timeout_ms?: unknown;
 	expect?: unknown;
 }
 
@@ -22,7 +23,16 @@ export function skipWait(args: Args): Args {
 
 function conditioned(steps: WireStep[], i: number): boolean {
 	const step = steps[i];
-	return step.tool === "set_value" || (Array.isArray(step.expect) && step.expect.length > 0) || steps[i + 1]?.wait_for !== undefined;
+	const next = steps[i + 1];
+	if (step.tool === "set_value" || (Array.isArray(step.expect) && step.expect.length > 0) || next?.wait_for !== undefined) return true;
+	// Native named actions already wait for their target. Don't stack a
+	// window-discovery hold in front of that wait on the same window.
+	if (step.tool !== "click" || !next || next.timeout_ms === 0) return false;
+	const from = step.args as Args | undefined;
+	const to = next.args as Args | undefined;
+	return !!from && !!to && typeof from.pid === "number" && typeof from.window_id === "number" &&
+		from.pid === to.pid && from.window_id === to.window_id && to.nth === undefined &&
+		typeof to.role === "string" && !!to.role.trim() && typeof to.name === "string" && !!to.name.trim();
 }
 
 export function skipStepWaits<T extends WireStep>(steps: T[]): T[] {

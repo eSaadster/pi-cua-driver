@@ -2,7 +2,7 @@
 
 [Pi](https://pi.dev) can fill in a form in a background macOS window while you keep typing in your editor. The extension uses [cua-driver](https://github.com/trycua/cua/tree/main/libs/cua-driver) to target the app without moving your pointer.
 
-Pi first reads the form without taking a screenshot. It can then fill two fields and click Search in one batch. A second window read lets Pi check the search results.
+Pi first reads the form without taking a screenshot. It can then fill two fields, click Search and check the results in one driver call.
 
 ## What changed
 
@@ -41,10 +41,10 @@ Upstream 0.86 consolidated desktop tools and retired some older ones. The `cua_*
 
 - **Local choice before Zen.** `cua_execute_goal` first runs a deterministic scorer over the approved option labels. When the goal fully names one label and no other option is close (including the more-specific `General Settings` over `General` case), it acts without a Zen request. Ambiguous or partial matches still go to Zen.
 - **Coalesced reads, cached parse.** Concurrent identical window reads join one in-flight driver request; a repeated read of the same `snapshot_id` reuses its parsed nodes/signature. Follow-up reads after a Zen decision and settle polls ask for `since:"latest"` diffs.
-- **Readiness checks.** Pi checks daemon status immediately after launch instead of sleeping for two seconds. After a fused goal action, Pi checks for the next control at 10, 30, 70, 130, 210, 310, 430 and 550 ms. It skips checks that fall during an AX read and stops as soon as the control is ready.
-- **Compiled replay.** A recorded skill's consecutive `cua_set_value` steps on one window resolve from one fresh snapshot and run in one `run_steps` driver request. Replay also reuses app/window discovery across steps that cannot change it.
+- **Readiness checks.** Pi checks daemon status immediately after launch instead of sleeping for two seconds. Ordered goals can wait up to 550 ms inside the action for a new, title-only button, link, heading or static text. Pi checks the returned tree locally; a native match alone never authorizes a click. An unmet expectation stops the goal unless the final condition is already true. For unsupported selectors or an intermediate loading tree, Pi still checks at 10, 30, 70, 130, 210, 310, 430 and 550 ms, skipping missed checks.
+- **Compiled replay.** A recorded skill's consecutive `cua_set_value` steps on one window resolve from one fresh snapshot and run in one `run_steps` driver request. Replay can use the full post-write observation for the next unique, enabled, non-sensitive selector on the same window. Incomplete, superseded or off-Space observations trigger a fresh read instead.
 - **Actionable AX view.** `cua_get_window_state` and `cua_get_accessibility_tree` accept `view:"actionable"`, optional `goal`, and `include_static_text`. Controls are listed first (goal-matching labels first) and static text is omitted unless requested or named by `query`; the default `full` view is unchanged.
-- **No blind post-action wait where a check replaces it.** On macOS the driver holds an action's reply for up to 300 ms (100 ms for an earlier step of `run_steps`) to report a window the action opened. The extension sends `post_action_wait:"none"` for every `cua_set_value`, for a `cua_run_steps` step that has its own `expect`, and for a step whose next step has a `wait_for`. A caller's own `post_action_wait` is kept, other actions keep the driver default, and the driver reports a window that opens later on the next action. If a driver refuses the argument, the call is sent once more without it and the argument is not added again in that session. `node scripts/verify/perf.mjs --forms --dist <old dist> --dist dist` compares the wait two builds ask for.
+- **No blind post-action wait where a check replaces it.** On macOS the driver holds an action's reply for up to 300 ms (100 ms for an earlier step of `run_steps`) to report a window the action opened. The extension sends `post_action_wait:"none"` for every `cua_set_value`, for a `cua_run_steps` step that has its own `expect`, for a step followed by `wait_for`, and for a click followed by a same-window named target that waits for itself (no `nth` or zero timeout). A caller's own `post_action_wait` is kept, other actions keep the driver default, and the driver reports a window that opens later on the next action. If a driver refuses the argument, the call is sent once more without it and the argument is not added again in that session. `node scripts/verify/perf.mjs --forms --dist <old dist> --dist dist` compares the wait two builds ask for.
 - **Stage timings.** Composite results include `details.timings_ms` with `total_ms` and per-stage `rpc`, `rpc.<tool>`, `driver` (when reported), `parse`, `compact`, `decision` and `settle` samples. `scripts/verify/perf.mjs` reports median per-stage times.
 
 If Pi is already open, run `/reload`. If an older workflow stores numeric indices, record it again to create a `skill.json` for `/cua-run`.
@@ -77,20 +77,20 @@ In Pi, run `/cua-status` to check the installation, daemon and permissions. Then
 
 > List the buttons in the current Finder window. Keep my editor in front and do not take a screenshot.
 
-## Fill a form with one batch
+## Fill a form and check the result
 
 Suppose a search form has fields for a city and a street. One `cua_launch_app` call returns `pid`, `window_id`, the window list and `tree_markdown`. Check the selected window title before acting. If the app has no window yet, use `cua_list_windows` instead of launching it again.
 
-If the AX tree lists City as `[4]`, Street as `[5]` and Search as `[6]`, Pi can send this `cua_batch` request:
+If the AX tree lists City as `[4]`, Street as `[5]` and Search as `[6]`, use `cua_run_steps` when you know what should appear:
 
 ```json
 {
   "pid": 123,
   "window_id": 456,
-  "actions": [
-    {"tool": "cua_set_value", "args": {"element_index": 4, "value": "London"}},
-    {"tool": "cua_set_value", "args": {"element_index": 5, "value": "Baker Street"}},
-    {"tool": "cua_click", "args": {"element_index": 6}}
+  "steps": [
+    {"tool": "set_value", "args": {"element_index": 4, "value": "London"}},
+    {"tool": "set_value", "args": {"element_index": 5, "value": "Baker Street"}},
+    {"tool": "click", "args": {"element_index": 6}, "expect": [{"role": "heading", "name": "Search results"}]}
   ]
 }
 ```
@@ -101,7 +101,7 @@ Use the IDs and indices from your window. Each AX read replaces the index map fo
 
 If the street field rejects the write, the batch stops at step 2. The city stays in the form, and Pi does not click Search. The error includes the failed step and a fresh AX tree if the window is still accessible. Check the current values before retrying.
 
-After a batch, check the result with `cua_get_accessibility_tree` or `cua_get_window_state` in `ax` mode. If the unfiltered tree stays empty, use `cua_screenshot` for a custom canvas.
+Check the returned observation before continuing. Use `cua_batch` instead when each child needs its own Pi policy check; it issues separate driver requests.
 
 ### Typing into terminals and custom-drawn apps
 
@@ -198,6 +198,8 @@ These tools need a driver that offers the matching native tool (tested against c
 
 - `cua_invoke_menu` runs one menu command by path and returns the window's tree. The app can come forward for a moment, so the call waits until the user has been idle for 3 s and is refused if they are busy. With `PI_CUA_FOREGROUND=ask` or `never` it needs `delivery_mode:"foreground"`. Commands named Send, Post, Publish or Submit are refused.
 - `cua_run_script` runs JavaScript in the driver's sandbox against one window. The extension replaces the driver's API with a smaller one: controls are addressed by role and name, each match is checked before input, and sends, Return, line breaks and sensitive controls are refused. The model check covers these rules.
+- `cua_screenshot` and `cua_find_text` accept an optional `region`, e.g. `{"x":100,"y":200,"width":400,"height":120}`. The driver still captures the window. Pi crops the PNG in memory before returning it (32 MP source limit) or filters OCR boxes to those entirely inside the region. Add the crop origin to image coordinates; OCR points are already window-relative. A failed crop never returns the full image.
+- Pixel inputs need a fresh image or text capture of that window. Use them first in a plan, once per capture. Pi checks macOS HID idle time before dispatch and refuses if it cannot verify inactivity since capture. Foreground requests also require 3 s idle and no activity since the relevant observation, when available. These checks are system-wide and cannot interrupt a native call in progress. Ordinary background AX inputs do not probe idle time.
 - `cua_find_text` returns recognised text with click points and sends no image to the model. It needs cua-driver's optional perception extension, whose icon model is AGPL-3.0. The extension never installs it.
 - With consent, `cua_agent_screen` moves a window to a virtual display. It checks the window’s bounds if the driver cannot confirm placement. Close the screen even if the move was unverified. On `close` or session shutdown, the driver restores the windows and Pi reports any returns it cannot verify.
 - `cua_launch_app` with a web URL waits for that page, up to 5 s, before it returns the tree. After a redirect to another site it returns within about 2 s.

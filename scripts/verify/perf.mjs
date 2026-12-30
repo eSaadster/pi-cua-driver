@@ -36,7 +36,7 @@ const fixtures = {
 	},
 };
 
-const formScenarios = ["run_steps with expect", "run_steps plain", "batch", "single set_value"];
+const formScenarios = ["named transition", "run_steps with expect", "run_steps plain", "batch", "single set_value"];
 
 if (values.child && values.forms) await forms(values.child, values.fixture, Number(values.runs));
 else if (values.child) await child(values.child, values.fixture, Number(values["zen-ms"]), Number(values.runs), !!values.ordered);
@@ -67,15 +67,22 @@ async function forms(dist, scenario, runs) {
 	await writeFile(cli, `#!/bin/sh\nif [ "$1" = status ]; then echo 'running'; echo '  socket: ${sock}'; else echo '{}'; fi\n`, { mode: 0o700 });
 	process.env.CUADRIVER_PATH = cli;
 	const fields = ["First", "Last", "City"];
-	let seq = 0, held = 0, rpcs = 0, written = {};
-	const tree = () => [...fields.map((name, i) => `- [${i + 3}] AXTextField "${name}" = "${written[i + 3] ?? ""}"`), '- [6] AXButton "Continue"'].join("\n");
+	let seq = 0, held = 0, rpcs = 0, written = {}, page = 0;
+	const transition = ['- [6] AXButton "Continue"', '- [7] AXButton "Details"', '- [8] AXHeading "Review"'];
+	const tree = () => scenario === "named transition" ? transition[page] : [...fields.map((name, i) => `- [${i + 3}] AXTextField "${name}" = "${written[i + 3] ?? ""}"`), '- [6] AXButton "Continue"'].join("\n");
 	const state = () => ({ pid: 1, window_id: 2, snapshot_id: `s${(++seq).toString(16).padStart(8, "0")}`, ui_tree_revision: seq, tree_markdown: tree() });
 	const hold = async (args, ms) => {
 		if (args.post_action_wait === "none") return;
 		held += ms;
 		await new Promise((r) => setTimeout(r, ms));
 	};
-	const act = (tool, args) => { if (tool === "set_value") written[Number(String(args.element_token).split(":")[1])] = String(args.value); };
+	const act = (tool, args) => {
+		if (tool === "set_value") written[Number(String(args.element_token).split(":")[1])] = String(args.value);
+		if (scenario === "named transition" && tool === "click") {
+			if (page === 0 && args.element_token?.endsWith(":6")) page++;
+			else if (page === 1 && args.role === "button" && args.name === "Details") page++;
+		}
+	};
 	const server = createServer((socket) => {
 		let chain = Promise.resolve();
 		createInterface({ input: socket }).on("line", (line) => {
@@ -110,11 +117,17 @@ async function forms(dist, scenario, runs) {
 	let passed = 0;
 	for (let i = 0; i < runs; i++) {
 		written = {};
+		page = 0;
 		await run("cua_get_window_state", target);
 		const before = { held, rpcs, updates };
 		const t0 = performance.now();
 		let result;
-		if (scenario === "single set_value") {
+		if (scenario === "named transition") {
+			result = await run("cua_run_steps", { ...target, steps: [
+				{ tool: "click", args: { element_index: 6 } },
+				{ tool: "click", args: { role: "button", name: "Details" }, expect: [{ name: "Review" }] },
+			] });
+		} else if (scenario === "single set_value") {
 			result = await run("cua_set_value", { ...target, element_index: 3, value: "a" });
 		} else if (scenario === "batch") {
 			result = await run("cua_batch", { ...target, actions: [...fields.map((_, f) => ({ tool: "cua_set_value", args: { element_index: f + 3, value: "v" + f } })), { tool: "cua_click", args: { element_index: 6 } }] });
@@ -123,8 +136,8 @@ async function forms(dist, scenario, runs) {
 			result = await run("cua_run_steps", { ...target, steps: [...fields.map((_, f) => ({ tool: "set_value", args: { element_index: f + 3, value: "v" + f } })), click] });
 		}
 		const ms = performance.now() - t0;
-		const expected = scenario === "single set_value" ? 1 : fields.length;
-		if (!result.isError && Object.keys(written).length === expected) passed++;
+		const expected = scenario === "named transition" ? 0 : scenario === "single set_value" ? 1 : fields.length;
+		if (!result.isError && Object.keys(written).length === expected && (scenario !== "named transition" || page === 2)) passed++;
 		samples.push({ ms, held: held - before.held, rpcs: rpcs - before.rpcs, updates: updates - before.updates });
 	}
 	const q = (k) => { const v = samples.map((s) => s[k]).sort((a, b) => a - b); return +v[Math.max(0, Math.ceil(v.length * 0.5) - 1)].toFixed(1); };
@@ -175,13 +188,22 @@ async function child(dist, fixtureName, zenMs, runs, ordered) {
 		screen += screen === 0 && fixtureName === "form" ? 2 : 1;
 		if (fixture.delayMs) readyAt = Date.now() + fixture.delayMs;
 	};
-	const server = createServer((socket) => createInterface({ input: socket }).on("line", (line) => {
+	const server = createServer((socket) => createInterface({ input: socket }).on("line", async (line) => {
 		const { name, args } = JSON.parse(line);
 		const setup = ["set_agent_cursor_enabled", "get_config", "set_config"].includes(name);
 		if (!setup) rpcs++;
 		let structured = { ok: true };
 		if (name === "get_window_state") { reads++; structured = state(); }
-		else if (name === "run_steps") { observes++; act(args.steps[0].tool, args.steps[0].args); structured = { ok: true, steps: [{ ok: true }], observation: { ok: true, state: state() } }; }
+		else if (name === "run_steps") {
+			observes++;
+			const step = args.steps[0];
+			act(step.tool, step.args);
+			// Simulate driver-side readiness, not the latency of real AX polling.
+			const hint = step.expect?.[0];
+			if (hint && readyAt > Date.now()) await new Promise((resolve) => setTimeout(resolve, Math.min(hint.timeout_ms, readyAt - Date.now() + 1)));
+			const ok = !hint || tree().toLowerCase().includes(('AX' + hint.role + ' "' + hint.name + '"').toLowerCase());
+			structured = { ok, steps: [ok ? { ok } : { ok, phase: "expect" }], observation: { ok: true, state: state() } };
+		}
 		else if (name === "click" || name === "set_value") act(name, args);
 		socket.write(JSON.stringify({ ok: true, result: { content: [{ type: "text", text: structured.tree_markdown ?? "OK" }], structuredContent: structured } }) + "\n");
 	}));

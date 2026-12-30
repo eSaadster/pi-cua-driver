@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { callTool } from "./client.js";
-import { onClear } from "./windows.js";
+import { onClear, snapshotOf } from "./windows.js";
 
 const run = promisify(execFile);
 
@@ -56,13 +56,69 @@ export function setIdleProbe(probe?: () => Promise<number | undefined>): void {
 	idleProbe = probe ?? hidIdleMs;
 }
 
-export async function userIdle(signal?: AbortSignal): Promise<boolean> {
+export async function userIdle(signal?: AbortSignal, observedAt?: number): Promise<boolean> {
 	for (let waited = 0; ; waited += 500) {
+		signal?.throwIfAborted();
 		const idle = await idleProbe();
-		if (idle === undefined) return false;
+		signal?.throwIfAborted();
+		// Waiting longer cannot make an interrupted observation fresh again.
+		if (idle === undefined || !Number.isFinite(idle) || (observedAt !== undefined && idle < performance.now() - observedAt)) return false;
 		if (idle >= idleNeededMs) return true;
 		if (waited >= idleWaitMs) return false;
 		await sleep(500, undefined, { signal });
+	}
+}
+
+// One visual observation, not a cache of screen contents. Starting a newer
+// capture or issuing any input invalidates even a still-pending OCR result.
+interface Visual { pid: number; windowId: number; at: number; captureId?: string }
+let visual: Visual | undefined;
+let generation = 0;
+export function discardVisual(): void {
+	generation++;
+	visual = undefined;
+}
+onClear(discardVisual);
+
+export function beginVisual(pid: number, windowId: number) {
+	discardVisual();
+	const ticket = generation, at = performance.now();
+	return (captureId: unknown) => {
+		if (ticket === generation) visual = { pid, windowId, at, captureId: typeof captureId === "string" ? captureId : undefined };
+	};
+}
+
+type Input = Record<string, unknown>;
+export async function guardDelivery(inputs: Input[], signal?: AbortSignal, idleChecked = false): Promise<string | undefined> {
+	const seen = visual;
+	discardVisual();
+	const ticket = generation;
+	let since: number | undefined;
+	let foreground = false;
+	for (const [i, args] of inputs.entries()) {
+		const pixel = args.x !== undefined || args.y !== undefined || args.capture_id !== undefined;
+		const fronts = !idleChecked && (args.delivery_mode === "foreground" || args.foreground_fallback === true);
+		if (!pixel && !fronts) continue;
+		foreground ||= fronts;
+		if (pixel) {
+			if (i !== 0 || !seen || seen.pid !== args.pid || seen.windowId !== args.window_id ||
+				(args.capture_id !== undefined && args.capture_id !== seen.captureId)) {
+				return "Not sent: pixel input needs a fresh screenshot or text capture of this window and must be the first step.";
+			}
+			since = seen.at;
+		} else if (typeof args.pid === "number" && typeof args.window_id === "number") {
+			const snap = snapshotOf(args.pid, args.window_id);
+			if (snap) since = Math.min(since ?? Infinity, snap.observedAt);
+		}
+	}
+	if (!foreground && since === undefined) return;
+	signal?.throwIfAborted();
+	const idle = await idleProbe();
+	signal?.throwIfAborted();
+	if (ticket !== generation) return "Not sent: another observation or action intervened. Read the window again.";
+	if (idle === undefined || !Number.isFinite(idle) || (foreground && idle < idleNeededMs) ||
+		(since !== undefined && idle < performance.now() - since)) {
+		return "Not sent: user activity or unknown idle time. Wait until idle and re-read the window before acting.";
 	}
 }
 

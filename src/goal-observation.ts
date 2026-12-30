@@ -11,6 +11,8 @@ export interface GoalObservation {
 	value?: string;
 	token?: string;
 	requireComplete?: boolean;
+	expect?: { role: string; name: string; timeout_ms: number };
+	expectMissed?: boolean;
 	dispatched?: boolean;
 	snapshotId?: string;
 	nodes?: AXNode[];

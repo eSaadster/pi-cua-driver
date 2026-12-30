@@ -33,6 +33,7 @@ export interface Snapshot {
 	windowTitle?: string;
 	values: Map<number, string>;
 	seq: number;
+	observedAt: number;
 	loose?: string;
 }
 export type SnapshotRole = "live" | "recovery" | "observation";
@@ -123,7 +124,7 @@ function rememberSnapshot(pid: number, windowId: number, result: CuaResult, node
 	snapshots.set(key, {
 		selectors, indices, snapshotId, query: options.query, role: options.role ?? "live",
 		uiTreeRevision: typeof ui_tree_revision === "number" ? ui_tree_revision : undefined,
-		signature: options.signature, values, seq: ++readSeq, loose: options.loose,
+		signature: options.signature, values, seq: ++readSeq, observedAt: performance.now(), loose: options.loose,
 		windowTitle: typeof result.details.window_title === "string" ? result.details.window_title : undefined,
 	});
 }

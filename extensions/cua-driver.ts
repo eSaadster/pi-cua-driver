@@ -13,6 +13,8 @@ import { composite, discardRecording, performAction, replay, replayLegacy, runSk
 import { cliBypass, shadowingSkills } from "../src/guards.js";
 import { reporting } from "../src/progress.js";
 import { agentScreen, closeAgentScreen, findText, invokeMenu } from "../src/native.js";
+import { beginVisual, discardVisual } from "../src/escalate.js";
+import { cropScreenshot } from "../src/region.js";
 import { runScript } from "../src/script.js";
 import { fileURLToPath } from "node:url";
 
@@ -37,6 +39,10 @@ const OptionalWindowId = Type.Optional(WindowIdParam);
 const OptionalElementIndex = Type.Optional(Type.Number({ description: "Index from the latest read of this window" }));
 const OptionalX = Type.Optional(Type.Number({ description: "Window-local screenshot pixel" }));
 const OptionalY = Type.Optional(Type.Number({ description: "Window-local screenshot pixel" }));
+const OptionalRegion = Type.Optional(Type.Object({
+	x: Type.Integer({ minimum: 0 }), y: Type.Integer({ minimum: 0 }),
+	width: Type.Integer({ minimum: 1 }), height: Type.Integer({ minimum: 1 }),
+}, { additionalProperties: false, description: "Limit output to this rectangle in window screenshot pixels, origin top left" }));
 const OptionalSession = Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "Public task label, same on every call" }));
 const OptionalDelivery = Type.Optional(Type.Union([Type.Literal("background"), Type.Literal("foreground")], {
 	description: "foreground briefly fronts the window; the tools escalate to it themselves when the user is idle, so set it only with the user's permission",
@@ -72,6 +78,7 @@ const cuaLaunchApp = defineTool({
 		arguments: Type.Optional(Type.Array(Type.String())),
 	}),
 	async execute(_id, params, signal, onUpdate) {
+		discardVisual();
 		return reporting(onUpdate, (progress) => launchWithAX(params, signal, progress));
 	},
 });
@@ -129,8 +136,12 @@ const cuaGetWindowState = defineTool({
 	}),
 	async execute(_id, params, signal) {
 		const { pid, window_id, mode = "ax", image_out, query, since, max_elements, max_depth, session, view, goal, include_static_text } = params;
-		if (mode !== "vision") return readWindow(pid, window_id, signal, { mode, image_out, query, since, max_elements, max_depth, session, view, goal, includeStaticText: include_static_text });
-		return callTool("get_window_state", { pid, window_id, capture_mode: mode, screenshot_out_file: image_out }, { signal, raw: true });
+		const finish = mode === "vision" || mode === "som" ? beginVisual(pid, window_id) : undefined;
+		const result = mode !== "vision"
+			? await readWindow(pid, window_id, signal, { mode, image_out, query, since, max_elements, max_depth, session, view, goal, includeStaticText: include_static_text })
+			: await callTool("get_window_state", { pid, window_id, capture_mode: mode, screenshot_out_file: image_out }, { signal, raw: true });
+		if (!result.isError && result.content.some(part => part.type === "image")) finish?.(result.details.capture_id);
+		return result;
 	},
 });
 
@@ -152,9 +163,13 @@ const cuaScreenshot = defineTool({
 	label: "CUA Screenshot",
 	description: "Window PNG, only when the AX tree is empty (canvas, custom WebView) or to check a terminal.",
 	promptSnippet: "Fallback for an empty AX tree only",
-	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam }),
-	async execute(_id, params, signal) {
-		return callTool("get_window_state", { ...params, capture_mode: "vision" }, { signal, timeout: 15_000, raw: true });
+	parameters: Type.Object({ pid: PidParam, window_id: WindowIdParam, region: OptionalRegion }),
+	async execute(_id, { region, pid, window_id }, signal) {
+		const finish = beginVisual(pid, window_id);
+		const shot = await callTool("get_window_state", { pid, window_id, capture_mode: "vision" }, { signal, timeout: 15_000, raw: true });
+		const result = region === undefined ? shot : await cropScreenshot(shot, region);
+		if (!result.isError && result.content.some(part => part.type === "image")) finish(shot.details.capture_id);
+		return result;
 	},
 });
 
@@ -596,7 +611,7 @@ const cuaBatch = defineTool({
 	description: "Run known GUI actions in order on one stable window; args take the named tool's parameters. Stops at the first failure with the AX tree.",
 	promptSnippet: "Execute known GUI actions in sequence without model round trips",
 	promptGuidelines: [
-		"End a cua_batch before a step needs new indices or a decision; to go on across screens use cua_run_steps with steps addressed by {role, name}. A step the driver cannot verify stops it: read the window before going on.",
+		"Prefer cua_run_steps with a final expect for predictable forms and navigation. Use cua_batch for stable targets needing individual tool checks; stop at a new screen or unverified input.",
 	],
 	executionMode: "sequential",
 	parameters: Type.Object({
@@ -710,6 +725,7 @@ const cuaFindText = defineTool({
 		pid: PidParam,
 		window_id: WindowIdParam,
 		query: Type.Optional(Type.String({ description: "Case-insensitive; a|b for either" })),
+		region: OptionalRegion,
 	}),
 	async execute(_id, params, signal) {
 		return findText(params, signal);

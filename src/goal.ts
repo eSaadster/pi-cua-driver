@@ -69,6 +69,17 @@ function visible(nodes: AXNode[], selector: GoalSelector): AXNode | undefined {
 	return target;
 }
 
+// A driver check is only a wake-up hint. Native name matching can be
+// broader than our exact selectors; the returned tree is still authoritative.
+function readinessHint(goal: Goal, index: number, nodes: AXNode[]): GoalObservation["expect"] {
+	if (!goal.ordered || (index + 1 === goal.allow.length && goal.done.value !== undefined)) return;
+	const target = goal.allow[index + 1]?.target ?? goal.done.target;
+	const { role, title, label, identifier, parent } = target;
+	if (parent || identifier || label || !title?.trim() || !/^AX(Button|Link|Heading|StaticText)$/.test(role)) return;
+	if (nodes.some((node) => matchesSelector(node, target))) return;
+	return { role: role.slice(2).toLowerCase(), name: title, timeout_ms: 550 };
+}
+
 function canAct(node: AXNode, target: GoalSelector): boolean {
 	if (target.parent && node.role === "AXDisclosureTriangle") {
 		return node.index !== undefined && node.pressable === true && !isDisabled(node) && !blockedTarget(node);
@@ -201,15 +212,16 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 			if (relative.length && (!token || token !== `${observedSnapshot}:${element_index}`)) {
 				return result("stopped", "AX snapshot changed before the parent-relative action");
 			}
-			const observation: GoalObservation = { tool, pid, window_id, element_index, value, token, requireComplete: relative.length > 0 };
+			const observation: GoalObservation = {
+				tool, pid, window_id, element_index, value, token, requireComplete: relative.length > 0,
+				expect: relative.length ? undefined : readinessHint(goal, i, nodes),
+			};
 			const before = token ? structuralSignature(nodes) : undefined;
 			progress?.(`step ${step}: ${action.action === "press" ? "press" : "set"} ${controlLabel(action.target) ?? action.target.role}`);
 			attempted = true;
 			// invoke still runs Pi's nested policy. Only the actual child handler
 			// can consume this scoped observation and dispatch the fused action.
 			checkResult(await goalObservation.run(observation, () => invoke(`cua_${tool}`, args, runSignal)));
-			attempted = false;
-			used.add(i);
 			if (observation.nodes) {
 				nodes = observation.nodes;
 				observedSnapshot = observation.snapshotId;
@@ -217,7 +229,12 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 				progress?.(`step ${step}: reading window`);
 				await read();
 			}
-			const ready = () => finished() || (structuralSignature(nodes) !== before && availableOptions().length > 0);
+			if (observation.expectMissed && !finished()) return result("stopped", "expected control did not appear");
+			attempted = false;
+			used.add(i);
+			const ready = () => finished() || (structuralSignature(nodes) !== before && (goal.ordered
+				? availableOptions().some((option) => option.id === `a${i + 1}`)
+				: availableOptions().length > 0));
 			if (observation.dispatched && !ready()) {
 				progress?.(`step ${step}: waiting for the window to settle`);
 				await settleGoalObservation(read, ready, runSignal);

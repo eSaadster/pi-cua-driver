@@ -91,10 +91,14 @@ export function instrument(socketPath) {
       const auth=trial.auth.find(x=>!x.used);
       const step=args.steps?.[0], action=step?.args, observe=args.observe;
       const keys=(object,expected)=>object&&Object.keys(object).every(k=>expected.includes(k));
+      const next = trial.fixture.allow[trial.auth.length]?.target ?? trial.fixture.done?.target;
+      const hint = step?.expect?.[0];
+      const validHint = step?.expect === undefined || (!trial.relative && next?.title && Array.isArray(step.expect) && step.expect.length === 1 &&
+        keys(hint,['role','name','timeout_ms']) && hint.name===next.title && hint.role===next.role.slice(2).toLowerCase() && hint.timeout_ms===550);
       if (!auth || !auth.snapshotId || trial.snapshotSocket!==this || trial.snapshot?.snapshot_id!==auth.snapshotId ||
         (auth.folder && (!trial.relative || trial.snapshot?.window_title!==auth.windowTitle || finderDisclosure(trial.snapshot.tree_markdown,auth.folder)!==auth.index)) ||
         args.pid!==pid || args.window_id!==window_id || !keys(args,['pid','window_id','steps','observe']) ||
-        !Array.isArray(args.steps) || args.steps.length!==1 || !keys(step,['tool','args']) || step.tool!==auth.name ||
+        !Array.isArray(args.steps) || args.steps.length!==1 || !keys(step,['tool','args','expect']) || !validHint || step.tool!==auth.name ||
         !keys(action,['pid','window_id','element_token','value','post_action_wait']) || action.pid!==pid || action.window_id!==window_id ||
         action.element_token!==`${auth.snapshotId}:${auth.index}` || action.value!==auth.value || action.post_action_wait!=='none' ||
         !keys(observe,['pid','window_id','include_screenshot','since',...(trial.relative?['max_elements']:[])]) || (observe.pid??args.pid)!==pid || (observe.window_id??args.window_id)!==window_id ||
