@@ -1,6 +1,6 @@
 {
   "name": "@esaadster/pi-cua-driver",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "CUA Driver computer-use tools for Pi — background macOS automation without stealing focus.",
   "type": "module",
   "scripts": {
