@@ -10,7 +10,7 @@ function quantile(values,p) {
 }
 function stats(rows,key) {
   const values=rows.map(r=>r[key]).filter(Number.isFinite);
-  return {n:values.length,p50:quantile(values,.5),p95:quantile(values,.95)};
+  return {n:values.length,missing:rows.length-values.length,p50:quantile(values,.5),p95:quantile(values,.95)};
 }
 let seed=0x1a220fc;
 function rand(n) {seed=(Math.imul(seed,1664525)+1013904223)>>>0;return Math.floor(seed/4294967296*n);}
@@ -32,9 +32,9 @@ const report=Object.fromEntries(Object.entries(groups).map(([name,rows])=>{
   const pairGroups=Map.groupBy(rows,r=>r.pair);
   const pairs=[...pairGroups.values()].map(rs=>[rs.find(r=>r.arm==='A'),rs.find(r=>r.arm.startsWith('B_'))]);
   const allowRatio=pairs.length>=40 && pairs.every(p=>p[0]?.pass && p[1]?.pass && p[1].arm==='B_final');
-  const metrics=['driver_overhead_ms','e2e_ms','launch_reset_ms','ax_ms','transport_parse_ms','app_settle_ms','decision_ms','ax_walks','daemon_rpcs','settle_polls','model_calls','bytes_rx','fused_rpc_ms'];
+  const metrics=['driver_overhead_ms','e2e_ms','launch_reset_ms','ax_ms','transport_parse_ms','app_settle_ms','decision_ms','ax_walks','daemon_rpcs','settle_polls','delta_reads','model_calls','decision_attempts','decision_accepted','decision_abstained','decision_errors','native_wait_steps','native_expect_checks','actions_dispatched','actions_verified','bytes_rx','fused_rpc_ms'];
   const live=rows.every(r=>r.live_pi);
-  if(live) metrics.push('pi_model_ms','pi_model_calls','zen_decision_ms','zen_model_calls');
+  if(live) metrics.push('pi_model_ms','pi_model_calls','zen_decision_ms','zen_model_calls','pi_usage_turns','pi_input_tokens','pi_output_tokens','pi_cache_read_tokens','pi_cache_write_tokens');
   const liveP95=live&&pairs.length===3&&pairs.every(p=>p[0]?.pass&&p[1]?.pass)
     ? {A:quantile(pairs.map(p=>p[0].e2e_ms),.95),B:quantile(pairs.map(p=>p[1].e2e_ms),.95)}:null;
   return [name,{requested_pairs:pairs.length,verified_pairs:pairs.filter(p=>p.every(r=>r?.pass)).length,

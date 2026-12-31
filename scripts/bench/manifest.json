@@ -20,6 +20,11 @@
     "driver_overhead_ms": "ax_ms + transport_parse_ms + app_settle_ms = e2e_ms - decision_ms",
     "fused_rpc_ms": "entire run_steps RPC when observe present and no vetted split; diagnostic only, accounted exactly once in transport_parse_ms",
     "ax_walks": "count requested AX observations, including fused observe; not proof of actual internal AX traversals; list_windows is timed in ax_ms but is not an AX walk",
+    "actions_dispatched": "count mutating action steps written to the driver, including fused steps; not proof of delivery or effect",
+    "actions_verified": "count direct actions with effect confirmed or fused steps the driver reports ok without an unverified effect; unknown if any action reply is lost; independent grade is the task-level proof",
+    "native_checks": "native_wait_steps and native_expect_checks count requested wait_for and expect checks; delta_reads counts since reads; settle_polls counts explicit settle re-polls",
+    "decisions": "model_calls is decision attempts; decision_accepted/abstained/errors split returned choices, abstentions and raised requests (including timeouts)",
+    "provider_tokens": "live Pi input, output, cache_read and cache_write tokens are reported separately from message.usage; totals require every turn to report that field; missing values remain unknown; no synthetic cost or double-counted cache total",
     "timingFields": "none assumed; inventory reply keys before adding an attribution rule"
   },
   "fixtures": {
