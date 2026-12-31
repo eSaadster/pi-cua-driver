@@ -811,6 +811,9 @@ const cuaExecuteGoal = defineTool({
 		}, { additionalProperties: false }),
 		max_steps: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, default: 5 })),
 		ordered: Type.Optional(Type.Boolean({ description: "Run allow in list order without model decisions" })),
+		success_observation: Type.Optional(Type.Union([Type.Literal("tree"), Type.Literal("receipt")], {
+			description: "Use 'receipt' if you only need proof of completion, not the next AX tree. Stops still include a tree.",
+		})),
 	}),
 	async execute(id, params, signal, onUpdate, ctx) {
 		return reporting(onUpdate, (progress) => composite.run(true, () => executeGoal(params, (name, args, actionSignal) => invokeAction(id, name, args, actionSignal, ctx), signal, progress)));

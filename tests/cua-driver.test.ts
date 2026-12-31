@@ -682,7 +682,7 @@ test("approved nested action fuses observation and caches its successor token", 
 	} });
 	assert.equal(result.details.status, "done");
 	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
-	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000001:3", post_action_wait: "none" } }], observe: { include_screenshot: false, since: null } });
+	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000001:3", post_action_wait: "none" }, expect: [{ role: "statictext", name: "Done", timeout_ms: 550 }] }], observe: { include_screenshot: false, since: null } });
 	await execute("cua_click", { ...target, element_index: 9 });
 	assert.deepEqual(requests.at(-1)?.args, { ...target, element_token: "s00000002:9" });
 });
@@ -701,6 +701,56 @@ test("ordered goals wait natively for absent, named successors and verify the fi
 	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps", "run_steps"]);
 });
 
+test("unordered goals hint only on the final unused action, even when it is first in allow", async () => {
+	const goal = prepareTokenGoal();
+	goal.allow.unshift({ action: "press", target: { role: "AXButton", title: "Next" } });
+	const hints: unknown[] = [];
+	replies.run_steps = ({ steps }) => {
+		hints.push((steps as { expect?: unknown }[])[0].expect);
+		currentTree = hints.length === 1 ? '[7] AXButton "Next"' : tokenDone;
+		return { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } };
+	};
+	assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
+	assert.deepEqual(hints, [undefined, [{ role: "statictext", name: "Done", timeout_ms: 550 }]]);
+	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps", "run_steps"]);
+});
+
+test("goal success receipt omits the tree, matched values and element indices", async () => {
+	const goal = prepareTokenGoal();
+	const done = {
+		target: { role: "AXTextField", title: "Result", parent: { role: "AXRow", contains: { role: "AXStaticText", value: "Private section" } } },
+		value: "Private result",
+	};
+	const params = { ...goal, ordered: true, success_observation: "receipt", done };
+	afterAction = () => {
+		currentTree = '- [1] AXRow\n  - [2] AXStaticText = "Private section"\n  - [8] AXTextField "Result" = "Private result"\n  - [9] AXButton "Unrelated control"';
+	};
+	const result = await execute("cua_execute_goal", params, nested);
+	assert.equal(result.details.status, "done", textOf(result));
+	assert.equal(result.details.completed, 1);
+	assert.deepEqual(result.details.receipt, {
+		target: { role: "AXTextField", title: "Result", parent: { role: "AXRow", contains: { role: "AXStaticText", value_matched: true } } },
+		value_matched: true,
+	});
+	assert.equal(result.details.tree_markdown, undefined);
+	assert.equal(result.details.snapshot_id, undefined);
+	assert.doesNotMatch(JSON.stringify(result), /Private section|Private result|Unrelated control|\[8\]/);
+	assert.equal((result.details.timings_ms as { stages: Record<string, unknown> }).stages.compact, undefined);
+});
+
+test("receipt mode still shows the stop tree when a native hint does not prove an exact match", async () => {
+	const goal = { ...prepareTokenGoal(), success_observation: "receipt" };
+	replies.run_steps = () => {
+		currentTree = '[6] AXStaticText "Done later" = "Done later"';
+		return { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } };
+	};
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.receipt, undefined);
+	assert.match(textOf(result), /Done later/);
+	assert.equal(requests.filter(r => r.name === "run_steps").length, 1);
+});
+
 test("ordered expect timeout stops with the new tree, without replaying or acting on a partial match", async () => {
 	const goal = { ...prepareTokenGoal(), ordered: true };
 	replies.run_steps = () => ({ ok: false, steps: [{ ok: false, phase: "expect" }], observation: { ok: true, state: { ...snapshot(), tree_markdown: '[6] AXStaticText "Done later" = "Done later"' } } });
@@ -711,13 +761,16 @@ test("ordered expect timeout stops with the new tree, without replaying or actin
 	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps"]);
 });
 
-test("ordered goals keep value checks local, even if the title already matches", async () => {
-	const goal = { ...prepareTokenGoal(), ordered: true, done: { target: { role: "AXTextField", title: "City" }, value: "Paris" } };
-	afterAction = () => { currentTree = '[6] AXTextField "City" = "London"'; };
-	beforeRead = () => { if (requests.length > 1) currentTree = '[6] AXTextField "City" = "Paris"'; };
-	assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
-	assert.equal((requests[1].args.steps as { expect?: unknown }[])[0].expect, undefined);
-	assert.equal(requests[2].name, "get_window_state");
+test("goals keep value checks local, even if the title already matches", async () => {
+	for (const ordered of [true, false]) {
+		clearSnapshots(); requests.length = 0;
+		const goal = { ...prepareTokenGoal(), ordered, done: { target: { role: "AXTextField", title: "City" }, value: "Paris" } };
+		afterAction = () => { currentTree = '[6] AXTextField "City" = "London"'; };
+		beforeRead = () => { if (requests.length > 1) currentTree = '[6] AXTextField "City" = "Paris"'; };
+		assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
+		assert.equal((requests[1].args.steps as { expect?: unknown }[])[0].expect, undefined);
+		assert.equal(requests[2].name, "get_window_state");
+	}
 });
 
 test("denied nested action never reaches the driver; a failed fused step never retries", async () => {
