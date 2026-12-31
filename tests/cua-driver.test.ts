@@ -425,8 +425,8 @@ test("replay compiles consecutive field writes into one run_steps request on one
 	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 1);
 	assert.equal(requests.filter((r) => r.name === "set_value").length, 0);
 	const timings = result.details.timings_ms as { stages: Record<string, { count: number }> };
-	// The pre-action read and the run_steps observation are two snapshots.
-	assert.equal(timings.stages.parse?.count, 2);
+	// Distinct snapshots with identical full AX text reuse the parsed content.
+	assert.equal(timings.stages.parse?.count, 1);
 	assert.equal(timings.stages.compact, undefined);
 });
 
@@ -1712,16 +1712,36 @@ test("concurrent identical reads join one in-flight AX walk and carry per-stage 
 	holdRead = undefined;
 });
 
-test("a repeated read of the same snapshot reuses the parsed AX nodes", async () => {
+test("identical full AX text reuses parsing across rotated snapshot ids, but freshness and indices are renewed", async () => {
 	holdRead = undefined;
+	tokenSnapshots = true;
 	const first = await execute("cua_get_window_state", target);
-	const parseFirst = (first.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse;
-	assert.equal(parseFirst?.count, 1);
-	// Same tree text and no snapshot id: the content-keyed cache avoids reparsing.
+	assert.equal((first.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse?.count, 1);
+	// The full text is identical, but the daemon issued a new snapshot id.
 	const second = await execute("cua_get_window_state", target);
-	const parseSecond = (second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse;
-	assert.equal(parseSecond, undefined);
+	assert.equal((second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse, undefined);
 	assert.equal(second.details.tree_markdown, first.details.tree_markdown);
+	assert.notEqual(second.details.snapshot_id, first.details.snapshot_id);
+	const stale = await execute("cua_click", { ...target, element_index: 4, snapshot_id: first.details.snapshot_id });
+	assert.equal(stale.isError, true);
+	assert.match(String(stale.details.error), /superseded \(live snapshot/);
+	assert.equal((await execute("cua_click", { ...target, element_index: 4 })).isError, false);
+	assert.equal(
+		requests.filter(r => r.name === "click").at(-1)?.args.element_token,
+		`${second.details.snapshot_id}:4`,
+	);
+});
+
+test("changed full AX text reparses even if the driver reuses its snapshot id", async () => {
+	tokenSnapshots = true;
+	replies.get_window_state = () => ({ ...snapshot(), snapshot_id: "s000000aa" });
+	const first = await execute("cua_get_window_state", target);
+	currentTree = '[4] AXButton "Renamed"';
+	const second = await execute("cua_get_window_state", target);
+	assert.equal(second.details.snapshot_id, first.details.snapshot_id);
+	assert.equal((second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse?.count, 1);
+	assert.match(textOf(second), /AXButton "Renamed"/);
+	assert.doesNotMatch(textOf(second), /AXButton "Go"/);
 });
 
 test("bash calls to the raw cua-driver CLI are refused, except read-only diagnostics", async () => {
