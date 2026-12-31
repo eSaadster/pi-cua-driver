@@ -7,6 +7,7 @@ export const liveInferenceScope = new AsyncLocalStorage();
 const now = () => performance.now();
 const readNames = new Set(['get_window_state','get_accessibility_tree','list_windows']);
 const actionNames = new Set(['click','set_value']);
+const actionStepNames = new Set(['click','right_click','double_click','set_value','type_text','press_key','hotkey','drag','scroll']);
 const exempt = new Set([...readNames,'set_agent_cursor_enabled','get_config','set_config']);
 const zenURL = 'https://opencode.ai/inference/systemone/v1/systemone';
 const zenModel = 'jev-1.13-free';
@@ -17,8 +18,27 @@ export async function timeDecision(call) {
   const start=now();
   const entry={start_ms:start-trial.started};
   trial.decisions.push(entry);
-  try {entry.choice=await call();return entry.choice;}
-  finally {entry.wall_ms=now()-start;}
+  try {
+    entry.choice=await call();
+    entry.outcome=entry.choice ? 'accepted' : 'abstain';
+    return entry.choice;
+  } catch (error) {
+    entry.outcome='error';
+    throw error;
+  } finally {entry.wall_ms=now()-start;}
+}
+
+// Count requested work from the wire request itself: how many mutating steps
+// were dispatched and how many driver waits/checks were requested. Confirmation
+// is recorded separately when a reply arrives so a lost reply stays unknown.
+export function requestAccounting(name, args) {
+  const steps=name==='run_steps'&&Array.isArray(args.steps)?args.steps:[];
+  return {
+    action_steps:name==='run_steps'?steps.filter(step=>actionStepNames.has(step.tool)).length:(actionStepNames.has(name)?1:0),
+    native_wait_steps:steps.filter(step=>step.wait_for!==undefined).length,
+    native_expect_checks:steps.reduce((count,step)=>count+(Array.isArray(step.expect)?step.expect.length:0),0),
+    delta_reads:name==='get_window_state'&&args.since!==undefined?1:0,
+  };
 }
 
 export async function timeSettle(call) {
@@ -137,7 +157,7 @@ export function instrument(socketPath) {
     } else if ((name==='set_agent_cursor_enabled' && args.enabled!==false) || (name==='set_config' && !Object.entries(args).every(([k,v])=>/^(?:post_)?action_delay(?:_ms)?$/.test(k)&&v===0))) {
       return denyWire('Benchmark wire guard: unexpected driver configuration write');
     }
-    const entry = {name, args, start_ms:now()-trial.started, bytes_rx:0, ...(trial.settling&&readNames.has(name)?{settle_poll:true}:{})};
+    const entry = {name, args, start_ms:now()-trial.started, bytes_rx:0, ...requestAccounting(name,args), ...(trial.settling&&readNames.has(name)?{settle_poll:true}:{})};
     trial.rpcs.push(entry);
     pending.set(this,{entry, trial, chunks:[], sent:now()});
     return write.call(this,data,...rest);
@@ -160,6 +180,16 @@ export function instrument(socketPath) {
             ...(d.route ? {route:d.route} : {}), ...(d.delivery?.mode ? {delivery_mode:d.delivery.mode} : {}),
             ...(d.user_disturbance ? {user_disturbance:d.user_disturbance} : {}),
             ...(r.ok===false?{error:r.error}:{}), ...(r.result?.isError&&!d.refusal?{error:r.result.content?.filter(c=>c.type==='text').map(c=>c.text).join('\n')}: {})});
+          if (p.entry.action_steps>0) {
+            if (p.entry.name==='run_steps') {
+              const steps=Array.isArray(d.steps)?d.steps:[];
+              const requested=Array.isArray(p.entry.args.steps)?p.entry.args.steps:[];
+              p.entry.action_verified=requested.reduce((count,request,index)=>count+(
+                actionStepNames.has(request.tool)&&steps[index]?.ok===true&&!['unverifiable','suspected_noop','partial'].includes(steps[index]?.effect)?1:0),0);
+            } else {
+              p.entry.action_verified=p.entry.ok===true&&d.effect==='confirmed'?1:0;
+            }
+          }
           if (p.entry.name==='run_steps') {
             const step=d.steps?.[0];
             p.entry.fused_outcome={ok:d.ok, failed_step:d.failed_step, step_ok:step?.ok, observation_ok:d.observation?.ok};
@@ -196,6 +226,15 @@ export function instrument(socketPath) {
   return () => {Socket.prototype.connect=connect;Socket.prototype.write=write;Socket.prototype.emit=emit;globalThis.fetch=oldFetch;};
 }
 
+function sumKnown(rows,key) {
+  return rows.every(row=>Number.isFinite(row[key])) ? rows.reduce((sum,row)=>sum+row[key],0) : undefined;
+}
+
+function sumTurnTokens(turns,field) {
+  if (!turns.length || !turns.every(turn=>Number.isFinite(turn.usage?.[field]))) return undefined;
+  return turns.reduce((sum,turn)=>sum+turn.usage[field],0);
+}
+
 export function summarize(trial, e2e_ms) {
   const ax=trial.rpcs.filter(r=>readNames.has(r.name));
   const fused=trial.rpcs.filter(r=>r.name==='run_steps'&&r.args.observe);
@@ -208,9 +247,25 @@ export function summarize(trial, e2e_ms) {
   const app_settle_ms=(trial.settles??[]).reduce((s,r)=>s+r.wall_ms,0);
   const transport_parse_ms=e2e_ms-ax_ms-decision_ms-app_settle_ms;
   if (transport_parse_ms < 0) throw new Error('Overlapping timing intervals');
+  const actionRows=trial.rpcs.filter(r=>r.action_steps>0);
+  const actions_dispatched=sumKnown(actionRows,'action_steps');
+  const actions_verified=sumKnown(actionRows,'action_verified');
+  const native_wait_steps=sumKnown(trial.rpcs,'native_wait_steps');
+  const native_expect_checks=sumKnown(trial.rpcs,'native_expect_checks');
+  const delta_reads=sumKnown(trial.rpcs,'delta_reads');
+  const decisionAccounting=trial.decisions.length&&trial.decisions.every(d=>d.outcome)
+    ? {decision_attempts:trial.decisions.length,decision_accepted:trial.decisions.filter(d=>d.outcome==='accepted').length,
+       decision_abstained:trial.decisions.filter(d=>d.outcome==='abstain').length,decision_errors:trial.decisions.filter(d=>d.outcome==='error').length}:{};
+  const tokenFields=[['input_tokens','pi_input_tokens'],['output_tokens','pi_output_tokens'],['cache_read_tokens','pi_cache_read_tokens'],['cache_write_tokens','pi_cache_write_tokens']];
+  const turns=trial.piTurns??[];
+  const providerAccounting=trial.livePi?{pi_usage_turns:turns.filter(turn=>turn.usage).length,
+    ...Object.fromEntries(tokenFields.flatMap(([field,key])=>{const value=sumTurnTokens(turns,field);return value===undefined?[]:[[key,value]];}))}:{};
   return {e2e_ms, ax_ms, transport_parse_ms, app_settle_ms, decision_ms, driver_overhead_ms:e2e_ms-decision_ms,
     fused_rpc_ms:fused.reduce((s,r)=>s+(r.wall_ms??0),0), ax_walks:ax.filter(r=>r.name!=='list_windows').length+fused.length, daemon_rpcs:trial.rpcs.length, settle_polls,
     model_calls:trial.decisions.length, bytes_rx:trial.rpcs.reduce((s,r)=>s+r.bytes_rx,0), wrong_target_actions:trial.wrong_target_actions,
-    ...(trial.livePi?{pi_model_ms,pi_model_calls:trial.piTurns.length,zen_decision_ms,zen_model_calls:trial.decisions.length,pi_turns:trial.piTurns}:{}),
+    ...(actions_dispatched!==undefined?{actions_dispatched}:{}), ...(actions_verified!==undefined?{actions_verified}:{}),
+    ...(native_wait_steps!==undefined?{native_wait_steps}:{}), ...(native_expect_checks!==undefined?{native_expect_checks}:{}), ...(delta_reads!==undefined?{delta_reads}:{}),
+    ...decisionAccounting,
+    ...(trial.livePi?{pi_model_ms,pi_model_calls:turns.length,zen_decision_ms,zen_model_calls:trial.decisions.length,pi_turns:turns,...providerAccounting}:{}),
     rpcs:trial.rpcs, decisions:trial.decisions, settles:trial.settles??[], policy:trial.policy};
 }

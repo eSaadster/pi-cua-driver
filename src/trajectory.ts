@@ -8,7 +8,7 @@ import { Value } from "@sinclair/typebox/value";
 import type { AXNode, Selector } from "./ax.js";
 import { checkResult } from "./batch.js";
 import { callTool, type CuaResult } from "./client.js";
-import { isUnverified, knownOffSpace, markUnverified, onClear, readSequence, readWindow, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, settleReads, snapshotOf, snapshotToken, wideElements, windowsFor, withSettled } from "./windows.js";
+import { isUnverified, knownOffSpace, markUnverified, onClear, readSequence, readWindow, reconcileBlock, recordRead, resolveToken, scanWindow, recordedSelector, settleReads, snapshotOf, snapshotToken, StaleIndexError, wideElements, windowsFor, withSettled } from "./windows.js";
 import { fallbackBlock, noteFallback, noteInput, sendBlock, wouldSend } from "./guards.js";
 import { type Change, discardVisual, escalatable, forgetForeground, foregroundPolicy, guardDelivery, learnedForeground, rememberForeground, rung, userIdle } from "./escalate.js";
 import { goalObservation, type GoalObservation } from "./goal-observation.js";
@@ -100,8 +100,8 @@ async function captureStep(active: Recording, name: string, input: Args, signal?
 	return step;
 }
 
-function actionError(error: string, dispatched = false): CuaResult {
-	return { content: [{ type: "text", text: error }], details: { error, dispatched }, isError: true };
+function actionError(error: string, dispatched = false, code?: string): CuaResult {
+	return { content: [{ type: "text", text: error }], details: { error, dispatched, ...(code && { code }) }, isError: true };
 }
 
 // Inputs that change app state. A later one waits until an unverified earlier one is reconciled.
@@ -316,20 +316,22 @@ export function inputBlock(name: string, args: Args): string | undefined {
 
 export async function performAction(name: string, args: Args, options: { signal?: AbortSignal; timeout?: number }): Promise<CuaResult> {
 	const active = recording;
+	const goal = goalObservation.getStore();
 	let token: string | undefined;
 	let wire: Args;
 	try {
 		({ wire, token } = wireArgs(args));
 	} catch (error) {
-		return actionError(error instanceof Error ? error.message : String(error));
+		const stale = error instanceof StaleIndexError && !active && goal && actionMatches(goal, name, args) && !goal.dispatched;
+		return actionError(error instanceof Error ? error.message : String(error), false,
+			stale ? "stale_before_dispatch" : undefined);
 	}
 	const blocked = inputBlock(name, args);
 	if (blocked) return actionError(blocked);
 	if (!active) {
-		const goal = goalObservation.getStore();
 		if (goal && actionMatches(goal, name, args)) {
 			if (goal.dispatched) return actionError("The goal action was already dispatched.");
-			if (token !== goal.token) return actionError("AX snapshot changed before the approved goal action.");
+			if (token !== goal.token) return actionError("AX snapshot changed before the approved goal action.", false, "stale_before_dispatch");
 			if (token) return fusedAction(goal, token, options);
 		}
 		const before = beforeOf(args.pid, args.window_id, args.element_index);

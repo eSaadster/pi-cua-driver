@@ -1,5 +1,5 @@
 import { compactAX, isDisabled, type AXNode, type Selector } from "./ax.js";
-import { checkResult } from "./batch.js";
+import { ActionError, checkResult } from "./batch.js";
 import type { CuaResult } from "./client.js";
 import { actionable, blockedTarget, labelOf, matchesSelector, supportedFor } from "./decision-targets.js";
 import { pickDecision } from "./decision.js";
@@ -20,6 +20,7 @@ interface Goal {
 	done: { target: GoalSelector; value?: string };
 	max_steps?: number;
 	ordered?: boolean;
+	success_observation?: "tree" | "receipt";
 }
 
 export type DecisionSource = "deterministic" | "jev" | "abstain";
@@ -71,9 +72,11 @@ function visible(nodes: AXNode[], selector: GoalSelector): AXNode | undefined {
 
 // A driver check is only a wake-up hint. Native name matching can be
 // broader than our exact selectors; the returned tree is still authoritative.
-function readinessHint(goal: Goal, index: number, nodes: AXNode[]): GoalObservation["expect"] {
-	if (!goal.ordered || (index + 1 === goal.allow.length && goal.done.value !== undefined)) return;
-	const target = goal.allow[index + 1]?.target ?? goal.done.target;
+function readinessHint(goal: Goal, index: number, nodes: AXNode[], used: ReadonlySet<number>): GoalObservation["expect"] {
+	if (!goal.ordered && goal.allow.some((_, i) => i !== index && !used.has(i))) return;
+	const next = goal.ordered ? goal.allow[index + 1] : undefined;
+	if (!next && goal.done.value !== undefined) return;
+	const target = next?.target ?? goal.done.target;
 	const { role, title, label, identifier, parent } = target;
 	if (parent || identifier || label || !title?.trim() || !/^AX(Button|Link|Heading|StaticText)$/.test(role)) return;
 	if (nodes.some((node) => matchesSelector(node, target))) return;
@@ -85,6 +88,24 @@ function canAct(node: AXNode, target: GoalSelector): boolean {
 		return node.index !== undefined && node.pressable === true && !isDisabled(node) && !blockedTarget(node);
 	}
 	return actionable(node) && !blockedTarget(node);
+}
+
+function receiptSelector({ role, title, label, identifier }: Selector): Selector {
+	return { role, ...(title !== undefined && { title }), ...(label !== undefined && { label }), ...(identifier !== undefined && { identifier }) };
+}
+
+function doneReceipt({ target, value }: Goal["done"]) {
+	const { parent } = target;
+	return {
+		target: {
+			...receiptSelector(target),
+			...(parent && { parent: {
+				...receiptSelector(parent),
+				contains: { ...receiptSelector(parent.contains), ...(parent.contains.value !== undefined && { value_matched: true }) },
+			} }),
+		},
+		...(value !== undefined && { value_matched: true }),
+	};
 }
 
 export async function executeGoal(goal: Goal, invoke: Invoke, signal?: AbortSignal, progress?: Progress): Promise<CuaResult> {
@@ -115,13 +136,17 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 	let attempted = false;
 	const decisions: Array<{ step: number; source: DecisionSource; action?: number }> = [];
 
-	async function read(since?: boolean) {
-		const snap = await scanWindow(pid, window_id, runSignal, relative.length ? { max_elements: wideElements } : since ? { since: "latest" } : {});
+	async function read(since?: boolean, fresh = false, complete = relative.length > 0) {
+		const snap = await scanWindow(pid, window_id, runSignal, {
+			...(complete ? { max_elements: wideElements } : since ? { since: "latest" } : {}),
+			...(fresh && { fresh: true }),
+		});
 		checkResult(snap.result);
 		const details = snap.result.details;
-		if (relative.length && (snap.diff !== undefined || details.truncated === true || typeof details.tree_markdown !== "string" ||
+		if (complete && (snap.diff !== undefined || details.truncated === true || typeof details.tree_markdown !== "string" ||
 			details.pid !== pid || details.window_id !== window_id || typeof details.snapshot_id !== "string")) {
-			throw new Error("Parent-relative goals require a complete AX snapshot of the goal window.");
+			throw new Error(relative.length ? "Parent-relative goals require a complete AX snapshot of the goal window."
+				: "Safe goal revalidation requires a complete AX snapshot of the goal window.");
 		}
 		observedSnapshot = typeof details.snapshot_id === "string" ? details.snapshot_id : undefined;
 		nodes = snap.nodes;
@@ -140,13 +165,21 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 		});
 	}
 
-	function result(status: "done" | "stopped", reason?: string): CuaResult {
-		const tree_markdown = timedSync("compact", () => compactAX(nodes));
+	function result(status: "done" | "stopped", reason?: string, evidence: { code?: "stale_before_dispatch"; dispatched?: boolean; tree_stale?: boolean } = {}): CuaResult {
 		const summary = `${status === "done" ? "Goal verified" : `Goal stopped: ${reason}`} (${used.size} actions completed).`;
-		const warning = attempted ? "\nThe last action may have run. Inspect the window before retrying." : "";
-		const details = { pid, window_id, status, completed: used.size, error: reason, attempted_unverified: attempted, decisions, tree_markdown };
+		const outcome = { pid, window_id, status, completed: used.size, error: reason, attempted_unverified: attempted, decisions, ...evidence };
+		if (status === "done" && goal.success_observation === "receipt") {
+			const receipt = doneReceipt(goal.done);
+			const details = { ...outcome, receipt };
+			return { content: [{ type: "text", text: `${summary} Verified ${JSON.stringify(receipt)}.` }], details, structuredContent: details, isError: false };
+		}
+		const tree_markdown = timedSync("compact", () => compactAX(nodes));
+		const warning = attempted ? "\nThe last action may have run. Inspect the window before retrying."
+			: evidence.tree_stale ? "\nThe AX tree below predates the refused action. Read the window again before retrying." : "";
+		const label = evidence.tree_stale ? "Last observed AX tree (stale)" : "Current AX tree";
+		const details = { ...outcome, tree_markdown };
 		return {
-			content: [{ type: "text", text: `${summary}${warning}\nCurrent AX tree:\n${tree_markdown || "(no controls)"}` }],
+			content: [{ type: "text", text: `${summary}${warning}\n${label}:\n${tree_markdown || "(no controls)"}` }],
 			details, structuredContent: details, isError: status !== "done",
 		};
 	}
@@ -202,26 +235,55 @@ async function executeGoalInner(goal: Goal, invoke: Invoke, signal?: AbortSignal
 				await read(true);
 				if (finished()) break;
 			}
-			const node = visible(nodes, action.target);
-			if (!node || !canAct(node, action.target)) return result("stopped", "chosen control changed before dispatch");
 			const tool = action.action === "press" ? "click" : "set_value";
-			const element_index = node.index!;
 			const value = action.action === "set_value" ? action.value : undefined;
-			const args = { pid, window_id, element_index, ...(value !== undefined && { value }) };
-			const token = snapshotToken(pid, window_id, element_index);
-			if (relative.length && (!token || token !== `${observedSnapshot}:${element_index}`)) {
-				return result("stopped", "AX snapshot changed before the parent-relative action");
+			let dispatched: { observation: GoalObservation; before: string | undefined } | undefined;
+			let rebound = false;
+			for (;;) {
+				const node = visible(nodes, action.target);
+				if (!node || !canAct(node, action.target)) {
+					return rebound
+						? result("stopped", "the approved control changed during revalidation; the refused action was not sent", { code: "stale_before_dispatch", dispatched: false })
+						: result("stopped", "chosen control changed before dispatch");
+				}
+				const element_index = node.index!;
+				const args = { pid, window_id, element_index, ...(value !== undefined && { value }) };
+				const token = snapshotToken(pid, window_id, element_index);
+				if (relative.length && (!token || token !== `${observedSnapshot}:${element_index}`)) {
+					return result("stopped", "AX snapshot changed before the parent-relative action");
+				}
+				const observation: GoalObservation = {
+					tool, pid, window_id, element_index, value, token, requireComplete: relative.length > 0,
+					expect: relative.length ? undefined : readinessHint(goal, i, nodes, used),
+				};
+				const before = token ? structuralSignature(nodes) : undefined;
+				progress?.(`step ${step}: ${rebound ? "retry once after a fresh read, " : ""}${action.action === "press" ? "press" : "set"} ${controlLabel(action.target) ?? action.target.role}`);
+				attempted = true;
+				try {
+					// invoke still runs Pi's nested policy. Only the actual child handler
+					// can consume this scoped observation and dispatch the fused action.
+					checkResult(await goalObservation.run(observation, () => invoke(`cua_${tool}`, args, runSignal)));
+				} catch (error) {
+					if (!(error instanceof ActionError && error.code === "stale_before_dispatch" && !error.dispatched) || observation.dispatched) throw error;
+					// The child refused the snapshot token before any input was sent.
+					attempted = false;
+					if (rebound) return result("stopped", error.message, { code: error.code, dispatched: false, tree_stale: true });
+					rebound = true;
+					progress?.(`step ${step}: revalidating the approved control after a pre-dispatch snapshot change`);
+					try {
+						await read(undefined, true, true);
+					} catch (readError) {
+						return result("stopped", `${readError instanceof Error ? readError.message : String(readError)}; the refused action was not sent.`,
+							{ code: error.code, dispatched: false, tree_stale: true });
+					}
+					if (finished()) break;
+					continue;
+				}
+				dispatched = { observation, before };
+				break;
 			}
-			const observation: GoalObservation = {
-				tool, pid, window_id, element_index, value, token, requireComplete: relative.length > 0,
-				expect: relative.length ? undefined : readinessHint(goal, i, nodes),
-			};
-			const before = token ? structuralSignature(nodes) : undefined;
-			progress?.(`step ${step}: ${action.action === "press" ? "press" : "set"} ${controlLabel(action.target) ?? action.target.role}`);
-			attempted = true;
-			// invoke still runs Pi's nested policy. Only the actual child handler
-			// can consume this scoped observation and dispatch the fused action.
-			checkResult(await goalObservation.run(observation, () => invoke(`cua_${tool}`, args, runSignal)));
+			if (!dispatched) continue;
+			const { observation, before } = dispatched;
 			if (observation.nodes) {
 				nodes = observation.nodes;
 				observedSnapshot = observation.snapshotId;

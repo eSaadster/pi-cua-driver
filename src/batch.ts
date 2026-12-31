@@ -16,7 +16,7 @@ type Validate = (tool: string, args: Record<string, unknown>) => void;
 
 /** An action error. `dispatched: false` means the driver never received the input. */
 export class ActionError extends Error {
-	constructor(message: string, readonly dispatched: boolean) {
+	constructor(message: string, readonly dispatched: boolean, readonly code?: string) {
 		super(message);
 	}
 }
@@ -24,7 +24,8 @@ export class ActionError extends Error {
 export function checkResult(result: CuaResult): void {
 	if (result.isError || result.details.success === false || result.details.ok === false) {
 		const text = result.content.map((block) => block.type === "text" ? block.text : "").join("\n");
-		throw new ActionError(String(result.details.error ?? (text || "Driver action failed")), result.details.dispatched !== false);
+		throw new ActionError(String(result.details.error ?? (text || "Driver action failed")), result.details.dispatched !== false,
+			typeof result.details.code === "string" ? result.details.code : undefined);
 	}
 }
 

@@ -310,6 +310,8 @@ interface ReadOptions {
 	view?: "full" | "actionable";
 	goal?: string;
 	includeStaticText?: boolean;
+	/** Do not join a read that may predate a refused action. Used for recovery revalidation. */
+	fresh?: boolean;
 }
 
 export function stripScreenshots(result: CuaResult): CuaResult {
@@ -334,10 +336,9 @@ export async function confirmSpace(pid: number, window_id: number, details: Reco
 	details.on_current_space = window ? window.on_current_space !== false : false;
 }
 
-// Parsed snapshots are immutable for one snapshot_id (the driver issues a new
-// id when the tree changes). Keep the parsed nodes and signature so a repeated
-// read of the same snapshot does not walk the text again. Text equality guards
-// against drivers that reuse an id.
+// Parsed AX text is immutable. Reuse the nodes and signature by window and exact
+// text, even when a new reply rotates its snapshot_id. Text equality guards
+// against hash collisions; rememberSnapshot still refreshes every live token.
 interface ParsedRead {
 	text: string;
 	nodes: AXNode[];
@@ -346,9 +347,7 @@ interface ParsedRead {
 const parsedReads = new Map<string, ParsedRead>();
 const PARSED_MAX = 16;
 
-function parsedKey(pid: number, windowId: number, snapshotId: string, text: string): string {
-	if (snapshotId !== "unnamed") return `${pid}:${windowId}:${snapshotId}`;
-	// Hash the text for unnamed snapshots so two different trees never share.
+function parsedKey(pid: number, windowId: number, text: string): string {
 	let h = 2166136261;
 	for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
 	return `${pid}:${windowId}:h${(h >>> 0).toString(16)}`;
@@ -433,6 +432,7 @@ function joinFlight(flight: ReadFlight, signal?: AbortSignal): Promise<ScanResul
 
 export function scanWindow(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<ScanResult> {
 	if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("The operation was aborted."));
+	if (options.fresh) return doScanWindow(pid, window_id, signal ?? new AbortController().signal, options);
 	const key = readFlightKey(pid, window_id, options);
 	let flight = readFlights.get(key);
 	if (!flight) {
@@ -521,7 +521,7 @@ export function recordRead(pid: number, window_id: number, result: CuaResult, op
 	let loose: string | undefined;
 	const notes: string[] = [];
 	if (read.kind === "full") {
-		const key = parsedKey(pid, window_id, id, read.text);
+		const key = parsedKey(pid, window_id, read.text);
 		const cached = parsedReads.get(key);
 		if (cached && cached.text === read.text) {
 			nodes = cached.nodes;

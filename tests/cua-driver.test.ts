@@ -46,6 +46,7 @@ let mockPng = "AA==";
 let beforeRead = () => {};
 let holdRead: Promise<void> | undefined;
 let failedFusedStep = false;
+let staleFusedReply = false;
 let lostFusedReply = false;
 // Per-test overrides of a tool's structuredContent, and extra read metadata.
 let replies: Record<string, (args: Record<string, unknown>) => unknown> = {};
@@ -98,13 +99,14 @@ const server = createServer((socket) => {
 			list_windows: { windows },
 			get_window_state: snapshot(),
 			run_steps: failedFusedStep ? { ok: false, steps: [{ ok: false, message: "fused step failed" }] }
+				: staleFusedReply ? { error: "AX snapshot changed before dispatch", code: "stale_before_dispatch", dispatched: false }
 				: { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } },
 		};
 		const ax = request.name === "get_window_state";
 		const result = {
-			isError: failed,
+			isError: failed || (staleFusedReply && request.name === "run_steps"),
 			content: [
-				{ type: "text", text: failed ? "AX write failed" : ax ? currentTree : "OK" },
+				{ type: "text", text: failed ? "AX write failed" : staleFusedReply && request.name === "run_steps" ? "AX snapshot changed before dispatch" : ax ? currentTree : "OK" },
 				...(ax && mockScreenshots && request.args.include_screenshot !== false ? [{ type: "image", mimeType: "image/png", data: mockPng }] : []),
 			],
 			structuredContent: replies[request.name]?.(request.args) ?? responses[request.name] ?? { name: request.name },
@@ -175,6 +177,7 @@ beforeEach(() => {
 	mockScreenshots = false;
 	mockPng = "AA==";
 	failedFusedStep = false;
+	staleFusedReply = false;
 	lostFusedReply = false;
 	lostRunSteps = false;
 	replyDelay = {};
@@ -425,8 +428,8 @@ test("replay compiles consecutive field writes into one run_steps request on one
 	assert.equal(requests.filter((r) => r.name === "get_window_state").length, 1);
 	assert.equal(requests.filter((r) => r.name === "set_value").length, 0);
 	const timings = result.details.timings_ms as { stages: Record<string, { count: number }> };
-	// The pre-action read and the run_steps observation are two snapshots.
-	assert.equal(timings.stages.parse?.count, 2);
+	// Distinct snapshots with identical full AX text reuse the parsed content.
+	assert.equal(timings.stages.parse?.count, 1);
 	assert.equal(timings.stages.compact, undefined);
 });
 
@@ -682,7 +685,7 @@ test("approved nested action fuses observation and caches its successor token", 
 	} });
 	assert.equal(result.details.status, "done");
 	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
-	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000001:3", post_action_wait: "none" } }], observe: { include_screenshot: false, since: null } });
+	assert.deepEqual(requests.at(-1)?.args, { ...target, steps: [{ tool: "click", args: { ...target, element_token: "s00000001:3", post_action_wait: "none" }, expect: [{ role: "statictext", name: "Done", timeout_ms: 550 }] }], observe: { include_screenshot: false, since: null } });
 	await execute("cua_click", { ...target, element_index: 9 });
 	assert.deepEqual(requests.at(-1)?.args, { ...target, element_token: "s00000002:9" });
 });
@@ -701,6 +704,56 @@ test("ordered goals wait natively for absent, named successors and verify the fi
 	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps", "run_steps"]);
 });
 
+test("unordered goals hint only on the final unused action, even when it is first in allow", async () => {
+	const goal = prepareTokenGoal();
+	goal.allow.unshift({ action: "press", target: { role: "AXButton", title: "Next" } });
+	const hints: unknown[] = [];
+	replies.run_steps = ({ steps }) => {
+		hints.push((steps as { expect?: unknown }[])[0].expect);
+		currentTree = hints.length === 1 ? '[7] AXButton "Next"' : tokenDone;
+		return { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } };
+	};
+	assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
+	assert.deepEqual(hints, [undefined, [{ role: "statictext", name: "Done", timeout_ms: 550 }]]);
+	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps", "run_steps"]);
+});
+
+test("goal success receipt omits the tree, matched values and element indices", async () => {
+	const goal = prepareTokenGoal();
+	const done = {
+		target: { role: "AXTextField", title: "Result", parent: { role: "AXRow", contains: { role: "AXStaticText", value: "Private section" } } },
+		value: "Private result",
+	};
+	const params = { ...goal, ordered: true, success_observation: "receipt", done };
+	afterAction = () => {
+		currentTree = '- [1] AXRow\n  - [2] AXStaticText = "Private section"\n  - [8] AXTextField "Result" = "Private result"\n  - [9] AXButton "Unrelated control"';
+	};
+	const result = await execute("cua_execute_goal", params, nested);
+	assert.equal(result.details.status, "done", textOf(result));
+	assert.equal(result.details.completed, 1);
+	assert.deepEqual(result.details.receipt, {
+		target: { role: "AXTextField", title: "Result", parent: { role: "AXRow", contains: { role: "AXStaticText", value_matched: true } } },
+		value_matched: true,
+	});
+	assert.equal(result.details.tree_markdown, undefined);
+	assert.equal(result.details.snapshot_id, undefined);
+	assert.doesNotMatch(JSON.stringify(result), /Private section|Private result|Unrelated control|\[8\]/);
+	assert.equal((result.details.timings_ms as { stages: Record<string, unknown> }).stages.compact, undefined);
+});
+
+test("receipt mode still shows the stop tree when a native hint does not prove an exact match", async () => {
+	const goal = { ...prepareTokenGoal(), success_observation: "receipt" };
+	replies.run_steps = () => {
+		currentTree = '[6] AXStaticText "Done later" = "Done later"';
+		return { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } };
+	};
+	const result = await execute("cua_execute_goal", goal, nested);
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.receipt, undefined);
+	assert.match(textOf(result), /Done later/);
+	assert.equal(requests.filter(r => r.name === "run_steps").length, 1);
+});
+
 test("ordered expect timeout stops with the new tree, without replaying or acting on a partial match", async () => {
 	const goal = { ...prepareTokenGoal(), ordered: true };
 	replies.run_steps = () => ({ ok: false, steps: [{ ok: false, phase: "expect" }], observation: { ok: true, state: { ...snapshot(), tree_markdown: '[6] AXStaticText "Done later" = "Done later"' } } });
@@ -711,13 +764,16 @@ test("ordered expect timeout stops with the new tree, without replaying or actin
 	assert.deepEqual(requests.map(r => r.name), ["get_window_state", "run_steps"]);
 });
 
-test("ordered goals keep value checks local, even if the title already matches", async () => {
-	const goal = { ...prepareTokenGoal(), ordered: true, done: { target: { role: "AXTextField", title: "City" }, value: "Paris" } };
-	afterAction = () => { currentTree = '[6] AXTextField "City" = "London"'; };
-	beforeRead = () => { if (requests.length > 1) currentTree = '[6] AXTextField "City" = "Paris"'; };
-	assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
-	assert.equal((requests[1].args.steps as { expect?: unknown }[])[0].expect, undefined);
-	assert.equal(requests[2].name, "get_window_state");
+test("goals keep value checks local, even if the title already matches", async () => {
+	for (const ordered of [true, false]) {
+		clearSnapshots(); requests.length = 0;
+		const goal = { ...prepareTokenGoal(), ordered, done: { target: { role: "AXTextField", title: "City" }, value: "Paris" } };
+		afterAction = () => { currentTree = '[6] AXTextField "City" = "London"'; };
+		beforeRead = () => { if (requests.length > 1) currentTree = '[6] AXTextField "City" = "Paris"'; };
+		assert.equal((await execute("cua_execute_goal", goal, nested)).details.status, "done");
+		assert.equal((requests[1].args.steps as { expect?: unknown }[])[0].expect, undefined);
+		assert.equal(requests[2].name, "get_window_state");
+	}
 });
 
 test("denied nested action never reaches the driver; a failed fused step never retries", async () => {
@@ -823,17 +879,130 @@ test("a control that disappears during the decision stops before any mutation", 
 	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
 });
 
-test("a snapshot token rotated after authorization refuses the original action", async () => {
+test("a pre-dispatch snapshot rotation refuses the original token, revalidates once and renews authorization", async () => {
 	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = tokenDone; };
+	let authorizations = 0;
+	let rotated = false;
 	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
-		// Another observation of the same row invalidates the token even when
-		// the row number and label did not change.
+		authorizations++;
+		// Another observation of the same row invalidates the original token even
+		// though the row number and label did not change.
+		if (!rotated) {
+			rotated = true;
+			await execute("cua_get_accessibility_tree", target);
+		}
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "done", textOf(result));
+	assert.equal(result.details.completed, 1);
+	assert.equal(authorizations, 2);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state", "run_steps"]);
+	const recovery = requests.filter(r => r.name === "get_window_state")[2];
+	const step = (requests.at(-1)?.args.steps as Array<{ args: { element_token: string } }>)[0];
+	assert.equal(step.args.element_token.endsWith(":3"), true);
+	assert.notEqual(step.args.element_token, `s00000001:3`);
+	assert.equal(recovery.args.role, undefined); // the extra fresh read was not limited to a query
+	assert.equal((recovery.args as { since?: unknown }).since, undefined);
+	assert.equal((recovery.args as { max_elements?: unknown }).max_elements, 2000);
+});
+
+test("a second rotation on the single revalidation stops safely without another mutation", async () => {
+	const goal = prepareTokenGoal();
+	let authorizations = 0;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
 		await execute("cua_get_accessibility_tree", target);
 		return nested.executeTool(name, args);
 	} });
 	assert.equal(result.details.status, "stopped");
 	assert.equal(result.details.error, "AX snapshot changed before the approved goal action.");
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
+	assert.equal(authorizations, 2);
+	assert.equal(result.details.code, "stale_before_dispatch");
+	assert.equal(result.details.dispatched, false);
+	assert.equal(result.details.attempted_unverified, false);
+	assert.equal(result.details.tree_stale, true);
+	assert.match(textOf(result), /tree below predates the refused action/);
+	assert.match(textOf(result), /Last observed AX tree \(stale\)/);
+	assert.doesNotMatch(textOf(result), /may have run/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state", "get_window_state"]);
+});
+
+test("a stale reply after the fused request was sent is never revalidated or retried", async () => {
+	const goal = prepareTokenGoal();
+	staleFusedReply = true;
+	let authorizations = 0;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.equal(authorizations, 1);
+	assert.equal(result.details.attempted_unverified, true);
+	assert.equal(result.details.code, undefined);
+	assert.match(textOf(result), /may have run/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
+});
+
+test("a pre-dispatch refusal from a removed index can rebind only to the same unique selector at its new index", async () => {
+	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = tokenDone; };
+	let authorizations = 0;
+	let moved = false;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		if (!moved) {
+			moved = true;
+			currentTree = '[9] AXLink "Settings"';
+			await execute("cua_get_accessibility_tree", target);
+		}
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "done", textOf(result));
+	assert.equal(authorizations, 2);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state", "run_steps"]);
+	const step = (requests.at(-1)?.args.steps as Array<{ args: { element_token: string } }>)[0];
+	assert.equal(step.args.element_token.endsWith(":9"), true);
+});
+
+test("a duplicate that appears during revalidation stops before dispatch with the fresh tree", async () => {
+	const goal = prepareTokenGoal();
+	let authorizations = 0;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		currentTree = duplicateSettings;
+		await execute("cua_get_accessibility_tree", target);
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.error, "the approved control changed during revalidation; the refused action was not sent");
+	assert.equal(authorizations, 1);
+	assert.equal(result.details.code, "stale_before_dispatch");
+	assert.equal(result.details.dispatched, false);
+	assert.equal(result.details.attempted_unverified, false);
+	assert.equal(result.details.tree_stale, undefined);
+	assert.match(textOf(result), /Current AX tree/);
+	assert.match(textOf(result), /\[4\] AXLink "Settings"/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state"]);
+});
+
+test("a policy denial after revalidation stops without another driver request", async () => {
+	const goal = prepareTokenGoal();
+	let authorizations = 0;
+	let rotated = false;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		if (!rotated) {
+			rotated = true;
+			await execute("cua_get_accessibility_tree", target);
+			return nested.executeTool(name, args);
+		}
+		return { result: { content: [{ type: "text", text: "denied by renewed policy" }], details: { dispatched: false } }, isError: true };
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.match(String(result.details.error), /denied by renewed policy/);
+	assert.equal(authorizations, 2);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state"]);
 });
 
 const duplicateSettings = '[3] AXLink "Settings"\n[4] AXLink "Settings"';
@@ -1659,16 +1828,36 @@ test("concurrent identical reads join one in-flight AX walk and carry per-stage 
 	holdRead = undefined;
 });
 
-test("a repeated read of the same snapshot reuses the parsed AX nodes", async () => {
+test("identical full AX text reuses parsing across rotated snapshot ids, but freshness and indices are renewed", async () => {
 	holdRead = undefined;
+	tokenSnapshots = true;
 	const first = await execute("cua_get_window_state", target);
-	const parseFirst = (first.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse;
-	assert.equal(parseFirst?.count, 1);
-	// Same tree text and no snapshot id: the content-keyed cache avoids reparsing.
+	assert.equal((first.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse?.count, 1);
+	// The full text is identical, but the daemon issued a new snapshot id.
 	const second = await execute("cua_get_window_state", target);
-	const parseSecond = (second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse;
-	assert.equal(parseSecond, undefined);
+	assert.equal((second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse, undefined);
 	assert.equal(second.details.tree_markdown, first.details.tree_markdown);
+	assert.notEqual(second.details.snapshot_id, first.details.snapshot_id);
+	const stale = await execute("cua_click", { ...target, element_index: 4, snapshot_id: first.details.snapshot_id });
+	assert.equal(stale.isError, true);
+	assert.match(String(stale.details.error), /superseded \(live snapshot/);
+	assert.equal((await execute("cua_click", { ...target, element_index: 4 })).isError, false);
+	assert.equal(
+		requests.filter(r => r.name === "click").at(-1)?.args.element_token,
+		`${second.details.snapshot_id}:4`,
+	);
+});
+
+test("changed full AX text reparses even if the driver reuses its snapshot id", async () => {
+	tokenSnapshots = true;
+	replies.get_window_state = () => ({ ...snapshot(), snapshot_id: "s000000aa" });
+	const first = await execute("cua_get_window_state", target);
+	currentTree = '[4] AXButton "Renamed"';
+	const second = await execute("cua_get_window_state", target);
+	assert.equal(second.details.snapshot_id, first.details.snapshot_id);
+	assert.equal((second.details.timings_ms as { stages: Record<string, { count: number }> }).stages.parse?.count, 1);
+	assert.match(textOf(second), /AXButton "Renamed"/);
+	assert.doesNotMatch(textOf(second), /AXButton "Go"/);
 });
 
 test("bash calls to the raw cua-driver CLI are refused, except read-only diagnostics", async () => {

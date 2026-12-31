@@ -8,6 +8,19 @@ export function safeModelError(error) {
     .slice(0,700);
 }
 
+// Keep only provider-reported counters. Missing or non-numeric counters stay
+// unknown (omitted), never zero. Report cache tokens separately; never add them
+// to input again because providers may already include them.
+export function providerUsage(usage) {
+  if (!usage || typeof usage !== 'object') return undefined;
+  const fields={input:'input_tokens',output:'output_tokens',cacheRead:'cache_read_tokens',cacheWrite:'cache_write_tokens'};
+  const recorded={};
+  for (const [source,key] of Object.entries(fields)) {
+    if (Number.isFinite(usage[source]) && usage[source] >= 0) recorded[key]=usage[source];
+  }
+  return Object.keys(recorded).length ? recorded : undefined;
+}
+
 // Measure the SDK's original, eager provider stream from invocation until its
 // terminal result. Hooks outside the stream (including tool execution) remain
 // in the agent's timing, but cannot use the live-provider fetch allowance.
@@ -27,6 +40,7 @@ export function measureLivePi(session, trial, pinned) {
       void stream.result().then(message=>{
         done();
         turn.stop_reason=message.stopReason;
+        turn.usage=providerUsage(message.usage);
         if(message.provider!==pinned.provider||message.model!==pinned.model) turn.error='SDK returned an unpinned model';
         else if(message.stopReason==='error'||message.stopReason==='aborted') turn.error=safeModelError(message.errorMessage??message.stopReason);
       },error=>{done();turn.error=safeModelError(error);});
