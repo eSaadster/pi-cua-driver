@@ -310,6 +310,8 @@ interface ReadOptions {
 	view?: "full" | "actionable";
 	goal?: string;
 	includeStaticText?: boolean;
+	/** Do not join a read that may predate a refused action. Used for recovery revalidation. */
+	fresh?: boolean;
 }
 
 export function stripScreenshots(result: CuaResult): CuaResult {
@@ -430,6 +432,7 @@ function joinFlight(flight: ReadFlight, signal?: AbortSignal): Promise<ScanResul
 
 export function scanWindow(pid: number, window_id: number, signal?: AbortSignal, options: ReadOptions = {}): Promise<ScanResult> {
 	if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("The operation was aborted."));
+	if (options.fresh) return doScanWindow(pid, window_id, signal ?? new AbortController().signal, options);
 	const key = readFlightKey(pid, window_id, options);
 	let flight = readFlights.get(key);
 	if (!flight) {

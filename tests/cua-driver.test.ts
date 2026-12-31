@@ -46,6 +46,7 @@ let mockPng = "AA==";
 let beforeRead = () => {};
 let holdRead: Promise<void> | undefined;
 let failedFusedStep = false;
+let staleFusedReply = false;
 let lostFusedReply = false;
 // Per-test overrides of a tool's structuredContent, and extra read metadata.
 let replies: Record<string, (args: Record<string, unknown>) => unknown> = {};
@@ -98,13 +99,14 @@ const server = createServer((socket) => {
 			list_windows: { windows },
 			get_window_state: snapshot(),
 			run_steps: failedFusedStep ? { ok: false, steps: [{ ok: false, message: "fused step failed" }] }
+				: staleFusedReply ? { error: "AX snapshot changed before dispatch", code: "stale_before_dispatch", dispatched: false }
 				: { ok: true, steps: [{ ok: true }], observation: { ok: true, state: snapshot() } },
 		};
 		const ax = request.name === "get_window_state";
 		const result = {
-			isError: failed,
+			isError: failed || (staleFusedReply && request.name === "run_steps"),
 			content: [
-				{ type: "text", text: failed ? "AX write failed" : ax ? currentTree : "OK" },
+				{ type: "text", text: failed ? "AX write failed" : staleFusedReply && request.name === "run_steps" ? "AX snapshot changed before dispatch" : ax ? currentTree : "OK" },
 				...(ax && mockScreenshots && request.args.include_screenshot !== false ? [{ type: "image", mimeType: "image/png", data: mockPng }] : []),
 			],
 			structuredContent: replies[request.name]?.(request.args) ?? responses[request.name] ?? { name: request.name },
@@ -175,6 +177,7 @@ beforeEach(() => {
 	mockScreenshots = false;
 	mockPng = "AA==";
 	failedFusedStep = false;
+	staleFusedReply = false;
 	lostFusedReply = false;
 	lostRunSteps = false;
 	replyDelay = {};
@@ -876,17 +879,130 @@ test("a control that disappears during the decision stops before any mutation", 
 	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
 });
 
-test("a snapshot token rotated after authorization refuses the original action", async () => {
+test("a pre-dispatch snapshot rotation refuses the original token, revalidates once and renews authorization", async () => {
 	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = tokenDone; };
+	let authorizations = 0;
+	let rotated = false;
 	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
-		// Another observation of the same row invalidates the token even when
-		// the row number and label did not change.
+		authorizations++;
+		// Another observation of the same row invalidates the original token even
+		// though the row number and label did not change.
+		if (!rotated) {
+			rotated = true;
+			await execute("cua_get_accessibility_tree", target);
+		}
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "done", textOf(result));
+	assert.equal(result.details.completed, 1);
+	assert.equal(authorizations, 2);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state", "run_steps"]);
+	const recovery = requests.filter(r => r.name === "get_window_state")[2];
+	const step = (requests.at(-1)?.args.steps as Array<{ args: { element_token: string } }>)[0];
+	assert.equal(step.args.element_token.endsWith(":3"), true);
+	assert.notEqual(step.args.element_token, `s00000001:3`);
+	assert.equal(recovery.args.role, undefined); // the extra fresh read was not limited to a query
+	assert.equal((recovery.args as { since?: unknown }).since, undefined);
+	assert.equal((recovery.args as { max_elements?: unknown }).max_elements, 2000);
+});
+
+test("a second rotation on the single revalidation stops safely without another mutation", async () => {
+	const goal = prepareTokenGoal();
+	let authorizations = 0;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
 		await execute("cua_get_accessibility_tree", target);
 		return nested.executeTool(name, args);
 	} });
 	assert.equal(result.details.status, "stopped");
 	assert.equal(result.details.error, "AX snapshot changed before the approved goal action.");
-	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state"]);
+	assert.equal(authorizations, 2);
+	assert.equal(result.details.code, "stale_before_dispatch");
+	assert.equal(result.details.dispatched, false);
+	assert.equal(result.details.attempted_unverified, false);
+	assert.equal(result.details.tree_stale, true);
+	assert.match(textOf(result), /tree below predates the refused action/);
+	assert.match(textOf(result), /Last observed AX tree \(stale\)/);
+	assert.doesNotMatch(textOf(result), /may have run/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state", "get_window_state"]);
+});
+
+test("a stale reply after the fused request was sent is never revalidated or retried", async () => {
+	const goal = prepareTokenGoal();
+	staleFusedReply = true;
+	let authorizations = 0;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.equal(authorizations, 1);
+	assert.equal(result.details.attempted_unverified, true);
+	assert.equal(result.details.code, undefined);
+	assert.match(textOf(result), /may have run/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "run_steps"]);
+});
+
+test("a pre-dispatch refusal from a removed index can rebind only to the same unique selector at its new index", async () => {
+	const goal = prepareTokenGoal();
+	afterAction = () => { currentTree = tokenDone; };
+	let authorizations = 0;
+	let moved = false;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		if (!moved) {
+			moved = true;
+			currentTree = '[9] AXLink "Settings"';
+			await execute("cua_get_accessibility_tree", target);
+		}
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "done", textOf(result));
+	assert.equal(authorizations, 2);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state", "run_steps"]);
+	const step = (requests.at(-1)?.args.steps as Array<{ args: { element_token: string } }>)[0];
+	assert.equal(step.args.element_token.endsWith(":9"), true);
+});
+
+test("a duplicate that appears during revalidation stops before dispatch with the fresh tree", async () => {
+	const goal = prepareTokenGoal();
+	let authorizations = 0;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		currentTree = duplicateSettings;
+		await execute("cua_get_accessibility_tree", target);
+		return nested.executeTool(name, args);
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.equal(result.details.error, "the approved control changed during revalidation; the refused action was not sent");
+	assert.equal(authorizations, 1);
+	assert.equal(result.details.code, "stale_before_dispatch");
+	assert.equal(result.details.dispatched, false);
+	assert.equal(result.details.attempted_unverified, false);
+	assert.equal(result.details.tree_stale, undefined);
+	assert.match(textOf(result), /Current AX tree/);
+	assert.match(textOf(result), /\[4\] AXLink "Settings"/);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state"]);
+});
+
+test("a policy denial after revalidation stops without another driver request", async () => {
+	const goal = prepareTokenGoal();
+	let authorizations = 0;
+	let rotated = false;
+	const result = await execute("cua_execute_goal", goal, { async executeTool(name: string, args: object) {
+		authorizations++;
+		if (!rotated) {
+			rotated = true;
+			await execute("cua_get_accessibility_tree", target);
+			return nested.executeTool(name, args);
+		}
+		return { result: { content: [{ type: "text", text: "denied by renewed policy" }], details: { dispatched: false } }, isError: true };
+	} });
+	assert.equal(result.details.status, "stopped");
+	assert.match(String(result.details.error), /denied by renewed policy/);
+	assert.equal(authorizations, 2);
+	assert.deepEqual(requests.map(({ name }) => name), ["get_window_state", "get_window_state", "get_window_state"]);
 });
 
 const duplicateSettings = '[3] AXLink "Settings"\n[4] AXLink "Settings"';
